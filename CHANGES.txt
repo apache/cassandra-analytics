@@ -1,5 +1,7 @@
 0.6.0
 -----
+ * Determine whether mutation tracking is enabled for keyspace for bulk writes (CASSANALYTICS-160)
+ * Upgrade sidecar version to 0.4.0
  * Utilize SAI indexes for filtering in bulk read path (CASSANALYTICS-199)
  * Size bloom filters by partition count (CASSANALYTICS-222)
  * Add COORDINATED_WRITE_FAST_FORWARD_ENABLED writer option to enable Sidecar fast forward for coordinated write (CASSANALYTICS-221)
