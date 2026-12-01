@@ -19,13 +19,18 @@
 
 package org.apache.cassandra.spark.bulkwriter;
 
+import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
+import java.util.TimeZone;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import org.apache.cassandra.spark.data.CqlField;
+import org.apache.spark.sql.catalyst.util.DateTimeUtils;
 
 import static org.apache.cassandra.spark.bulkwriter.SqlToCqlTypeConverter.ASCII;
 import static org.apache.cassandra.spark.bulkwriter.SqlToCqlTypeConverter.BIGINT;
@@ -54,6 +59,7 @@ import static org.apache.cassandra.spark.bulkwriter.TableSchemaTestCommon.mockLi
 import static org.apache.cassandra.spark.bulkwriter.TableSchemaTestCommon.mockMapCqlType;
 import static org.apache.cassandra.spark.bulkwriter.TableSchemaTestCommon.mockSetCqlType;
 import static org.apache.cassandra.spark.bulkwriter.TableSchemaTestCommon.mockUdtCqlType;
+import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
 
@@ -117,6 +123,48 @@ public final class SqlToCqlTypeConverterTest
     public void testNoOpTypes(CqlField.CqlType dataType)
     {
         assertConverterType(dataType, SqlToCqlTypeConverter.NoOp.class);
+    }
+
+    @Test
+    public void testDateFromSparkDateInAnyTimeZone()
+    {
+        // Spark passes a date to the writer as a java.sql.Date at midnight in the time zone of the JVM, in the hybrid
+        // Julian and Gregorian calendar, while Cassandra stores proleptic Gregorian days
+        List<LocalDate> dates = Arrays.asList(LocalDate.of(2024, 2, 1),
+                                              LocalDate.of(1969, 12, 31),
+                                              LocalDate.of(1500, 3, 1),
+                                              LocalDate.of(0, 1, 1),
+                                              LocalDate.of(-1, 6, 15));
+        TimeZone defaultTimeZone = TimeZone.getDefault();
+        try
+        {
+            for (String timeZone : Arrays.asList("UTC", "Europe/Madrid", "Asia/Tokyo", "America/Los_Angeles"))
+            {
+                TimeZone.setDefault(TimeZone.getTimeZone(timeZone));
+                SqlToCqlTypeConverter.Converter<?> converter = SqlToCqlTypeConverter.getConverter(mockCqlType(DATE));
+                for (LocalDate date : dates)
+                {
+                    int days = Math.toIntExact(date.toEpochDay());
+                    java.sql.Date sparkDate = DateTimeUtils.toJavaDate(days);
+
+                    assertThat(timeZone + " " + date, converter.convert(sparkDate), equalTo(days - Integer.MIN_VALUE));
+                }
+            }
+        }
+        finally
+        {
+            TimeZone.setDefault(defaultTimeZone);
+        }
+    }
+
+    @Test
+    public void testDateFromLocalDate()
+    {
+        // Spark passes LocalDate values when spark.sql.datetime.java8API.enabled is set
+        SqlToCqlTypeConverter.Converter<?> converter = SqlToCqlTypeConverter.getConverter(mockCqlType(DATE));
+        LocalDate date = LocalDate.of(2024, 2, 1);
+
+        assertThat(converter.convert(date), equalTo((int) date.toEpochDay() - Integer.MIN_VALUE));
     }
 
     public static void assertConverterType(CqlField.CqlType dataType, Class expectedType)

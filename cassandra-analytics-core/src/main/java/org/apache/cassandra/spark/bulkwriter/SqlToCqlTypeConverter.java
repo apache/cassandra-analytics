@@ -26,6 +26,7 @@ import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -48,6 +49,7 @@ import org.apache.cassandra.spark.data.CqlTable;
 import org.apache.cassandra.spark.utils.SparkTypeUtils;
 import org.apache.cassandra.spark.utils.UUIDs;
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema;
+import org.apache.spark.sql.catalyst.util.DateTimeUtils;
 import org.apache.spark.unsafe.types.CalendarInterval;
 import scala.Tuple2;
 
@@ -526,7 +528,19 @@ public final class SqlToCqlTypeConverter implements Serializable
         @Override
         public Integer convertInternal(Object object)
         {
-            if (object instanceof Date)
+            if (object instanceof java.sql.Date)
+            {
+                // Spark passes dates as a java.sql.Date at midnight in the time zone of the JVM, in the hybrid
+                // Julian and Gregorian calendar. Spark's inverse conversion gives back the proleptic Gregorian day,
+                // which is the day Cassandra stores, for any time zone and for dates before the common era.
+                return fromDaysSinceEpoch(DateTimeUtils.fromJavaDate((java.sql.Date) object));
+            }
+            else if (object instanceof LocalDate)
+            {
+                // Spark passes dates as LocalDate when spark.sql.datetime.java8API.enabled is set
+                return fromDaysSinceEpoch(Math.toIntExact(((LocalDate) object).toEpochDay()));
+            }
+            else if (object instanceof Date)
             {
                 return fromDate((Date) object);
             }
@@ -544,6 +558,14 @@ public final class SqlToCqlTypeConverter implements Serializable
         {
             long millisSinceEpoch = value.getTime();
             return fromMillisSinceEpoch(millisSinceEpoch);
+        }
+
+        protected int fromDaysSinceEpoch(int daysSinceEpoch)
+        {
+            // Same encoding as fromMillisSinceEpoch
+            int result = daysSinceEpoch;
+            result -= Integer.MIN_VALUE;
+            return result;
         }
 
         protected int fromMillisSinceEpoch(long millisSinceEpoch)
