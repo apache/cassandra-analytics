@@ -45,7 +45,7 @@ import com.google.common.collect.Range;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.bridge.WriterTable;
+import org.apache.cassandra.bridge.CqlTableWriteContext;
 import org.apache.cassandra.spark.bulkwriter.token.MultiClusterReplicaAwareFailureHandler;
 import org.apache.cassandra.spark.bulkwriter.token.ReplicaAwareFailureHandler;
 import org.apache.cassandra.spark.bulkwriter.token.TokenRangeMapping;
@@ -75,7 +75,7 @@ public class RecordWriter
     private final ExecutorService executorService;
     private final Path baseDir;
 
-    private final CqlWriterValueConverter valueConverter;
+    private final CqlTableWriteContext tableWriteContext;
     private StreamSession<?> streamSession = null;
 
     /**
@@ -110,13 +110,11 @@ public class RecordWriter
                                                                taskContextSupplier.get());
 
         writerContext.cluster().startupValidate();
-        WriterTable writerTable = writerContext.bridge()
-                                               .buildWriterTable(writerContext.schema().getTableSchema().createStatement,
-                                                                 writerContext.job().qualifiedTableName().keyspace(),
-                                                                 IGNORED_REPLICATION_FACTOR,
-                                                                 writerContext.cluster().getPartitioner(),
-                                                                 writerContext.schema().getUserDefinedTypeStatements());
-        valueConverter = new CqlWriterValueConverter(writerTable, writerContext.bridge().getVersion());
+        tableWriteContext = CqlTableWriteContexts.get(writerContext.bridge(),
+                                                      writerContext.job().qualifiedTableName().keyspace(),
+                                                      writerContext.schema().getTableSchema().createStatement,
+                                                      writerContext.schema().getUserDefinedTypeStatements(),
+                                                      writerContext.cluster().getPartitioner());
     }
 
     /**
@@ -378,7 +376,7 @@ public class RecordWriter
 
         for (int i = 0; i < columnNames.length; i++)
         {
-            map.put(columnNames[i], valueConverter.convert(columnNames[i], values[i]));
+            map.put(columnNames[i], tableWriteContext.convert(columnNames[i], values[i]));
         }
 
         return map;

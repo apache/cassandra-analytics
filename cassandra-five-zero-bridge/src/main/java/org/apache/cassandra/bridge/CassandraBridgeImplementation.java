@@ -333,11 +333,11 @@ public class CassandraBridgeImplementation extends CassandraBridge
     }
 
     @Override
-    public WriterTable buildWriterTable(@NotNull String createStatement,
-                                        @NotNull String keyspace,
-                                        @NotNull ReplicationFactor replicationFactor,
-                                        @NotNull Partitioner partitioner,
-                                        @NotNull Set<String> udts)
+    public CqlTableWriteContext buildWriteContext(@NotNull String createStatement,
+                                                  @NotNull String keyspace,
+                                                  @NotNull ReplicationFactor replicationFactor,
+                                                  @NotNull Partitioner partitioner,
+                                                  @NotNull Set<String> udts)
     {
         SchemaBuilder schemaBuilder = new SchemaBuilder(createStatement, keyspace, replicationFactor, partitioner, cassandraTypes -> udts, null, 0, false);
         // Take the metadata from the schema update that registers this definition of the table, rather than
@@ -350,7 +350,10 @@ public class CassandraBridgeImplementation extends CassandraBridge
         CanonicalValueConverter canonicalValueConverter = new CanonicalValueConverterImplementation(columnTypes,
                                                                                                     codecs,
                                                                                                     VectorAwareCollectionElementSorter.VECTOR_AWARE_INSTANCE);
-        return new WriterTable(schemaBuilder.build(), new PartitionKeyEncoderImplementation(metadata), canonicalValueConverter);
+        return new CqlTableWriteContext(schemaBuilder.build(),
+                                        getVersion(),
+                                        new PartitionKeyEncoderImplementation(metadata),
+                                        canonicalValueConverter);
     }
 
     @Override

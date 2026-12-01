@@ -54,8 +54,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.apache.cassandra.bridge.CassandraBridge;
 import org.apache.cassandra.bridge.CassandraBridgeFactory;
 import org.apache.cassandra.bridge.CassandraVersion;
+import org.apache.cassandra.bridge.CqlTableWriteContext;
 import org.apache.cassandra.bridge.SSTableWriter;
-import org.apache.cassandra.bridge.WriterTable;
 import org.apache.cassandra.spark.data.BridgeUdtValue;
 import org.apache.cassandra.spark.data.CqlTable;
 import org.apache.cassandra.spark.data.LocalDataLayer;
@@ -346,6 +346,25 @@ class TokenizerTest
 
     @ParameterizedTest(name = "{index}: version={0}")
     @MethodSource("versions")
+    void keysDoNotChangeWhenTheWriteContextIsEvicted(String version)
+    {
+        TestTable table = new TestTable(KEYSPACE, "pk1 %1$s, pk2 frozen<set<text>>, value int, PRIMARY KEY ((pk1, pk2))",
+                                        "frozen<nested_udt>", "pk1", "pk2", "value");
+        TestSchema schema = new TestSchema(version, Partitioner.Murmur3Partitioner, table);
+        Object[] row = schema.normalize(new Object[]{nestedUdt(1, set("b", "a"), simpleUdt(2, "x")), set("d", "c"), 1});
+        Tokenizer tokenizer = schema.tokenizer();
+        DecoratedKey key = tokenizer.getDecoratedKey(row);
+
+        // The tokenizer keeps its context, and a new one keys rows with a context built again for the table
+        CqlTableWriteContexts.invalidateAll();
+        Tokenizer newTokenizer = schema.tokenizer();
+
+        assertThat(tokenizer.getDecoratedKey(row)).isEqualTo(key);
+        assertThat(newTokenizer.getDecoratedKey(row)).isEqualTo(key);
+    }
+
+    @ParameterizedTest(name = "{index}: version={0}")
+    @MethodSource("versions")
     void nullPartitionKeyIsRejected(String version)
     {
         TestTable table = new TestTable(KEYSPACE, "pk %s, value int, PRIMARY KEY (pk)", "frozen<simple_udt>", "pk", "value");
@@ -498,7 +517,7 @@ class TokenizerTest
     private Path writeRows(TestSchema schema, List<Object[]> rows) throws IOException
     {
         TestTable table = schema.table;
-        CqlWriterValueConverter valueConverter = schema.valueConverter();
+        CqlTableWriteContext writeContext = schema.writeContext;
         Path directory = Files.createDirectories(tempDir.resolve(table.name));
         try (SSTableWriter writer = schema.bridge.getSSTableWriter(directory.toString(),
                                                                    schema.partitioner.name(),
@@ -514,7 +533,7 @@ class TokenizerTest
                 for (int column = 0; column < table.columnNames.length; column++)
                 {
                     String columnName = table.columnNames[column];
-                    values.put(columnName, valueConverter.convert(columnName, row[column]));
+                    values.put(columnName, writeContext.convert(columnName, row[column]));
                 }
                 writer.addRow(values);
             }
@@ -738,7 +757,7 @@ class TokenizerTest
     private static final class TestSchema
     {
         final CassandraBridge bridge;
-        final WriterTable writerTable;
+        final CqlTableWriteContext writeContext;
         final CqlTable cqlTable;
         final TableSchema tableSchema;
         final Partitioner partitioner;
@@ -749,9 +768,10 @@ class TokenizerTest
             this.bridge = CassandraBridgeFactory.get(version);
             this.partitioner = partitioner;
             this.table = table;
-            this.writerTable = bridge.buildWriterTable(table.createStatement, table.keyspace,
-                                                       RecordWriter.IGNORED_REPLICATION_FACTOR, partitioner, table.udtStatements);
-            this.cqlTable = writerTable.table();
+            // The context that RecordWriter writes the rows with
+            this.writeContext = CqlTableWriteContexts.get(bridge, table.keyspace, table.createStatement,
+                                                          table.udtStatements, partitioner);
+            this.cqlTable = writeContext.table();
             StructType dataFrameSchema = new StructType();
             for (String columnName : table.columnNames)
             {
@@ -791,11 +811,6 @@ class TokenizerTest
         Object[] normalize(Object[] sparkRow)
         {
             return BroadcastableTableSchema.from(tableSchema).normalize(sparkRow.clone());
-        }
-
-        CqlWriterValueConverter valueConverter()
-        {
-            return new CqlWriterValueConverter(writerTable, bridge.getVersion());
         }
     }
 

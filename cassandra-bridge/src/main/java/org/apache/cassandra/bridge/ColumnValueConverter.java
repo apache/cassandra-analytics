@@ -17,7 +17,7 @@
  * under the License.
  */
 
-package org.apache.cassandra.spark.bulkwriter;
+package org.apache.cassandra.bridge;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -27,29 +27,24 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.apache.cassandra.bridge.CanonicalValueConverter;
-import org.apache.cassandra.bridge.CassandraVersion;
-import org.apache.cassandra.bridge.WriterTable;
 import org.apache.cassandra.spark.data.BridgeUdtValue;
 import org.apache.cassandra.spark.data.CqlField;
 import org.apache.cassandra.spark.data.CqlTable;
 import org.jetbrains.annotations.NotNull;
 
 /**
- * Converts the values of a row normalized by {@link SqlToCqlTypeConverter} into the form that the bridge's
- * {@link org.apache.cassandra.bridge.SSTableWriter} accepts. {@link BridgeUdtValue} instances become the bridge's
- * UDT values and tuples, which are normalized to {@code Object[]}, become the bridge's tuple values. The bridge's
- * {@link CanonicalValueConverter} then sorts the sets and maps nested in the values, so that the writer stores them
- * as Cassandra stores their CQL literals.
+ * Converts the column values of a row, as the bulk writer normalizes them from Spark, into the values that the
+ * {@link SSTableWriter} of {@link CassandraBridge#getSSTableWriter} takes. {@link BridgeUdtValue} instances become
+ * the bridge's UDT values and tuples, which are normalized to {@code Object[]}, become the bridge's tuple values.
+ * The bridge's {@link CanonicalValueConverter} then sorts the sets and maps nested in the values, so that the writer
+ * stores them as Cassandra stores their CQL literals.
  * <p>
- * {@link RecordWriter} converts every column of a row before writing it, and {@link Tokenizer} converts the
- * partition key columns before computing the token of the row. Both must convert in the same way, so that the
- * token computed for a row is the token of the partition key that the SSTable writer derives from it.
+ * The input value is never modified. The bulk writer converts the partition key of a row to compute its token
+ * before Spark shuffles the row, and the shuffled row must keep values that Spark can serialize.
  * <p>
- * The input value is never modified. {@link Tokenizer} converts a row before Spark shuffles it, and the shuffled
- * row must keep values that Spark can serialize.
+ * Thread-safe.
  */
-class CqlWriterValueConverter
+final class ColumnValueConverter
 {
     private final CqlTable cqlTable;
     private final CassandraVersion version;
@@ -57,19 +52,22 @@ class CqlWriterValueConverter
     private final Map<String, CqlField.CqlUdt> udtCache = new ConcurrentHashMap<>();
 
     /**
-     * @param writerTable table being written, built by the bridge whose SSTable writer writes the values
-     * @param version     version of that bridge
+     * @param cqlTable                table whose column values are converted
+     * @param version                 version of the bridge whose SSTable writer writes the values
+     * @param canonicalValueConverter that bridge's canonical value converter for the table
      */
-    CqlWriterValueConverter(@NotNull WriterTable writerTable, @NotNull CassandraVersion version)
+    ColumnValueConverter(@NotNull CqlTable cqlTable,
+                         @NotNull CassandraVersion version,
+                         @NotNull CanonicalValueConverter canonicalValueConverter)
     {
-        this.cqlTable = writerTable.table();
+        this.cqlTable = cqlTable;
         this.version = version;
-        this.canonicalValueConverter = writerTable.canonicalValueConverter();
+        this.canonicalValueConverter = canonicalValueConverter;
     }
 
     /**
      * @param columnName name of the column the value belongs to
-     * @param value      value normalized by {@link SqlToCqlTypeConverter}
+     * @param value      value as the bulk writer normalizes it from Spark
      * @return the value in the form that the bridge's SSTable writer accepts for the column
      */
     Object convert(String columnName, Object value)
