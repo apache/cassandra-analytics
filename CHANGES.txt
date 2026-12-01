@@ -1,5 +1,6 @@
 0.5.0
 -----
+ * Bulk writer shuffle rebuilds inet values as 0.0.0.0 or :: with Kryo (CASSANALYTICS-224)
  * RandomPartitioner hashing consumes the key buffer it hashes (CASSANALYTICS-223)
  * Preserve empty (non-null) tuple and UDT field values on read (CASSANALYTICS-209)
  * CDC Avro schemas and records fail for quoted CQL names that are invalid in Avro or mixed case (CASSANALYTICS-216)
