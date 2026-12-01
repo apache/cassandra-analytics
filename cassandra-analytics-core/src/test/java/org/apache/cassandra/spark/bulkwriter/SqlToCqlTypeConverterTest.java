@@ -19,6 +19,10 @@
 
 package org.apache.cassandra.spark.bulkwriter;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.Collection;
@@ -59,9 +63,11 @@ import static org.apache.cassandra.spark.bulkwriter.TableSchemaTestCommon.mockLi
 import static org.apache.cassandra.spark.bulkwriter.TableSchemaTestCommon.mockMapCqlType;
 import static org.apache.cassandra.spark.bulkwriter.TableSchemaTestCommon.mockSetCqlType;
 import static org.apache.cassandra.spark.bulkwriter.TableSchemaTestCommon.mockUdtCqlType;
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public final class SqlToCqlTypeConverterTest
 {
@@ -126,6 +132,27 @@ public final class SqlToCqlTypeConverterTest
     }
 
     @Test
+    public void testVarIntFromDecimal()
+    {
+        // The bulk reader returns varint values as Spark decimals, which reach the writer as BigDecimal
+        SqlToCqlTypeConverter.Converter<?> converter = SqlToCqlTypeConverter.getConverter(mockCqlType(VARINT));
+        BigInteger expected = new BigInteger("-98765432109876543210");
+
+        assertThat(converter.convert(new BigDecimal(expected)), equalTo(expected));
+        assertThat(converter.convert(new scala.math.BigDecimal(new BigDecimal(expected))), equalTo(expected));
+        assertThat(converter.convert(new BigDecimal("42.000")), equalTo(BigInteger.valueOf(42)));
+    }
+
+    @Test
+    public void testVarIntRejectsFractionalDecimal()
+    {
+        SqlToCqlTypeConverter.Converter<?> converter = SqlToCqlTypeConverter.getConverter(mockCqlType(VARINT));
+
+        RuntimeException exception = assertThrows(RuntimeException.class, () -> converter.convert(new BigDecimal("1.5")));
+        assertThat(exception.getMessage(), containsString("VARINT"));
+    }
+
+    @Test
     public void testDateFromSparkDateInAnyTimeZone()
     {
         // Spark passes a date to the writer as a java.sql.Date at midnight in the time zone of the JVM, in the hybrid
@@ -165,6 +192,26 @@ public final class SqlToCqlTypeConverterTest
         LocalDate date = LocalDate.of(2024, 2, 1);
 
         assertThat(converter.convert(date), equalTo((int) date.toEpochDay() - Integer.MIN_VALUE));
+    }
+
+    @Test
+    public void testInetFromAddressBytes() throws UnknownHostException
+    {
+        // The bulk reader returns inet values as the bytes of the address
+        SqlToCqlTypeConverter.Converter<?> converter = SqlToCqlTypeConverter.getConverter(mockCqlType(INET));
+
+        assertThat(converter.convert(new byte[]{127, 0, 0, 1}), equalTo(InetAddress.getByName("127.0.0.1")));
+        assertThat(converter.convert(InetAddress.getByName("2001:db8::1").getAddress()),
+                   equalTo(InetAddress.getByName("2001:db8::1")));
+    }
+
+    @Test
+    public void testInetRejectsInvalidAddressBytes()
+    {
+        SqlToCqlTypeConverter.Converter<?> converter = SqlToCqlTypeConverter.getConverter(mockCqlType(INET));
+
+        RuntimeException exception = assertThrows(RuntimeException.class, () -> converter.convert(new byte[]{1, 2, 3}));
+        assertThat(exception.getMessage(), containsString("INET"));
     }
 
     public static void assertConverterType(CqlField.CqlType dataType, Class expectedType)

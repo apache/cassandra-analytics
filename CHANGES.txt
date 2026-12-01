@@ -1,5 +1,6 @@
 0.5.0
 -----
+ * Bulk writer rejects the varint and inet values returned by the bulk reader (CASSANALYTICS-226)
  * Bulk writer stores dates a day off east of UTC and drops the BCE era (CASSANALYTICS-225)
  * Bulk writer shuffle rebuilds inet values as 0.0.0.0 or :: with Kryo (CASSANALYTICS-224)
  * RandomPartitioner hashing consumes the key buffer it hashes (CASSANALYTICS-223)

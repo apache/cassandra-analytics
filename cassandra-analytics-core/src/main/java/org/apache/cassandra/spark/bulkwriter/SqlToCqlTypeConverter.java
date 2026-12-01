@@ -23,6 +23,7 @@ import java.io.Serializable;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -367,6 +368,18 @@ public final class SqlToCqlTypeConverter implements Serializable
             {
                 return InetAddresses.forString((String) object);
             }
+            else if (object instanceof byte[])
+            {
+                // The bulk reader returns inet values as the bytes of the address
+                try
+                {
+                    return InetAddress.getByAddress((byte[]) object);
+                }
+                catch (UnknownHostException exception)
+                {
+                    throw new RuntimeException("Unsupported conversion for INET from " + ((byte[]) object).length + " bytes", exception);
+                }
+            }
             else
             {
                 throw new RuntimeException("Unsupported conversion for INET from " + object.getClass().getTypeName());
@@ -429,16 +442,37 @@ public final class SqlToCqlTypeConverter implements Serializable
             {
                 return BigInteger.valueOf((Integer) object);
             }
+            // The bulk reader returns varint values as Spark decimals with a scale of zero
+            else if (object instanceof BigDecimal)
+            {
+                return toBigIntegerExact((BigDecimal) object);
+            }
+            else if (object instanceof scala.math.BigDecimal)
+            {
+                return toBigIntegerExact(((scala.math.BigDecimal) object).bigDecimal());
+            }
             else
             {
-                throw new RuntimeException("Unsupported conversion for VARCHAR from " + object.getClass().getTypeName());
+                throw new RuntimeException("Unsupported conversion for VARINT from " + object.getClass().getTypeName());
+            }
+        }
+
+        private static BigInteger toBigIntegerExact(BigDecimal decimal)
+        {
+            try
+            {
+                return decimal.toBigIntegerExact();
+            }
+            catch (ArithmeticException exception)
+            {
+                throw new RuntimeException("Unsupported conversion for VARINT from decimal with a fractional part " + decimal, exception);
             }
         }
 
         @Override
         public String toString()
         {
-            return "VarChar";
+            return "VarInt";
         }
     }
 
