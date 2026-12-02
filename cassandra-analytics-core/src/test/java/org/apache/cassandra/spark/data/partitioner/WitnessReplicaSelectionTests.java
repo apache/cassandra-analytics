@@ -62,21 +62,16 @@ public class WitnessReplicaSelectionTests
      */
     private static CassandraRing witnessRing()
     {
-        Map<Range<BigInteger>, List<CassandraInstance>> replicas = new LinkedHashMap<>();
-        Map<Range<BigInteger>, List<CassandraInstance>> witnesses = new LinkedHashMap<>();
-        for (Range<BigInteger> range : Arrays.asList(R1, R2, R3, R4))
-        {
-            replicas.put(range, Arrays.asList(N1, N2, N3));
-        }
-        witnesses.put(R1, Collections.singletonList(N3));
-        witnesses.put(R2, Collections.singletonList(N1));
-        witnesses.put(R3, Collections.singletonList(N2));
-        witnesses.put(R4, Collections.singletonList(N3));
+        Map<Range<BigInteger>, List<Replica>> replicas = new LinkedHashMap<>();
+        replicas.put(R1, Arrays.asList(Replica.full(N1), Replica.full(N2), Replica.witness(N3)));
+        replicas.put(R2, Arrays.asList(Replica.witness(N1), Replica.full(N2), Replica.full(N3)));
+        replicas.put(R3, Arrays.asList(Replica.full(N1), Replica.witness(N2), Replica.full(N3)));
+        replicas.put(R4, Arrays.asList(Replica.full(N1), Replica.full(N2), Replica.witness(N3)));
         return new CassandraRing(Partitioner.Murmur3Partitioner, "test",
                                  new ReplicationFactor(ImmutableMap.of(
                                  "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
                                  "dc1", "3/1")),
-                                 Arrays.asList(N1, N2, N3), replicas, witnesses);
+                                 Arrays.asList(N1, N2, N3), replicas);
     }
 
     /**
@@ -154,17 +149,14 @@ public class WitnessReplicaSelectionTests
     public void testNotEnoughFullReplicasNamesTheExcludedWitness()
     {
         // A range reported with one full replica and its witness, as when a datacenter is short of nodes
-        Map<Range<BigInteger>, List<CassandraInstance>> replicas = new LinkedHashMap<>();
+        Map<Range<BigInteger>, List<Replica>> replicas = new LinkedHashMap<>();
         replicas.put(Range.openClosed(Partitioner.Murmur3Partitioner.minToken(), Partitioner.Murmur3Partitioner.maxToken()),
-                     Arrays.asList(N1, N3));
-        Map<Range<BigInteger>, List<CassandraInstance>> witnesses = new LinkedHashMap<>();
-        witnesses.put(Range.openClosed(Partitioner.Murmur3Partitioner.minToken(), Partitioner.Murmur3Partitioner.maxToken()),
-                      Collections.singletonList(N3));
+                     Arrays.asList(Replica.full(N1), Replica.witness(N3)));
         CassandraRing ring = new CassandraRing(Partitioner.Murmur3Partitioner, "test",
                                                new ReplicationFactor(ImmutableMap.of(
                                                "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
                                                "dc1", "3/1")),
-                                               Arrays.asList(N1, N2, N3), replicas, witnesses);
+                                               Arrays.asList(N1, N2, N3), replicas);
         RecordingDataLayer dataLayer = new RecordingDataLayer(ring, ConsistencyLevel.LOCAL_QUORUM);
 
         assertThatThrownBy(() -> dataLayer.sstables(0, null, Collections.emptyList()))

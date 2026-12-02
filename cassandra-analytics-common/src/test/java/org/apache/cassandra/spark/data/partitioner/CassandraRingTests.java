@@ -569,6 +569,15 @@ public class CassandraRingTests
     // Cassandra-reported token ranges, used for witness-enabled keyspaces where the locally
     // derived ranges cannot be trusted because the derivation ignores racks
 
+    private static Map<Range<BigInteger>, List<Replica>> allFull(Map<Range<BigInteger>, List<CassandraInstance>> reported)
+    {
+        Map<Range<BigInteger>, List<Replica>> result = new LinkedHashMap<>();
+        reported.forEach((range, instances) -> result.put(range, instances.stream()
+                                                                          .map(Replica::full)
+                                                                          .collect(Collectors.toList())));
+        return result;
+    }
+
     private static CassandraRing reportedRangeRing()
     {
         List<CassandraInstance> instances = Arrays.asList(new CassandraInstance("0", "n1", "dc1"),
@@ -585,7 +594,7 @@ public class CassandraRingTests
                                  new ReplicationFactor(ImmutableMap.of(
                                  "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
                                  "dc1", "3/1")),
-                                 instances, reported);
+                                 instances, allFull(reported));
     }
 
     private static Set<String> replicaNamesAt(CassandraRing ring, long token)
@@ -713,7 +722,7 @@ public class CassandraRingTests
                                                    new ReplicationFactor(ImmutableMap.of(
                                                    "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
                                                    "dc1", "2")),
-                                                   instances, reported))
+                                                   instances, allFull(reported)))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("not present in the ring instances");
     }
@@ -725,7 +734,7 @@ public class CassandraRingTests
                                  new ReplicationFactor(ImmutableMap.of(
                                  "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
                                  "dc1", "3")),
-                                 instances, reported);
+                                 instances, allFull(reported));
     }
 
     @Test
@@ -803,46 +812,44 @@ public class CassandraRingTests
     new CassandraInstance("100", "n2", "dc1"),
     new CassandraInstance("200", "n3", "dc1"));
 
-    private static Map<Range<BigInteger>, List<CassandraInstance>> witnessRingReplicas()
-    {
-        CassandraInstance n1 = WITNESS_RING_INSTANCES.get(0);
-        CassandraInstance n2 = WITNESS_RING_INSTANCES.get(1);
-        CassandraInstance n3 = WITNESS_RING_INSTANCES.get(2);
-        Map<Range<BigInteger>, List<CassandraInstance>> replicas = new LinkedHashMap<>();
-        replicas.put(Range.openClosed(Partitioner.Murmur3Partitioner.minToken(), BigInteger.ZERO), Arrays.asList(n1, n2, n3));
-        replicas.put(Range.openClosed(BigInteger.ZERO, BigInteger.valueOf(100L)), Arrays.asList(n2, n3, n1));
-        replicas.put(Range.openClosed(BigInteger.valueOf(100L), BigInteger.valueOf(200L)), Arrays.asList(n3, n1, n2));
-        replicas.put(Range.openClosed(BigInteger.valueOf(200L), Partitioner.Murmur3Partitioner.maxToken()), Arrays.asList(n1, n2, n3));
-        return replicas;
-    }
-
     /**
      * Three nodes with {@code '3/1'}: every node replicates every range, and is the witness for some of them, which is
      * why witness status cannot be a per-node property.
      */
-    private static CassandraRing witnessRing()
+    private static Map<Range<BigInteger>, List<Replica>> witnessRingReplicas()
     {
         CassandraInstance n1 = WITNESS_RING_INSTANCES.get(0);
         CassandraInstance n2 = WITNESS_RING_INSTANCES.get(1);
         CassandraInstance n3 = WITNESS_RING_INSTANCES.get(2);
-        Map<Range<BigInteger>, List<CassandraInstance>> witnesses = new LinkedHashMap<>();
-        witnesses.put(Range.openClosed(Partitioner.Murmur3Partitioner.minToken(), BigInteger.ZERO), Collections.singletonList(n3));
-        witnesses.put(Range.openClosed(BigInteger.ZERO, BigInteger.valueOf(100L)), Collections.singletonList(n1));
-        witnesses.put(Range.openClosed(BigInteger.valueOf(100L), BigInteger.valueOf(200L)), Collections.singletonList(n2));
-        witnesses.put(Range.openClosed(BigInteger.valueOf(200L), Partitioner.Murmur3Partitioner.maxToken()), Collections.singletonList(n3));
+        Map<Range<BigInteger>, List<Replica>> replicas = new LinkedHashMap<>();
+        replicas.put(Range.openClosed(Partitioner.Murmur3Partitioner.minToken(), BigInteger.ZERO),
+                     Arrays.asList(Replica.full(n1), Replica.full(n2), Replica.witness(n3)));
+        replicas.put(Range.openClosed(BigInteger.ZERO, BigInteger.valueOf(100L)),
+                     Arrays.asList(Replica.full(n2), Replica.full(n3), Replica.witness(n1)));
+        replicas.put(Range.openClosed(BigInteger.valueOf(100L), BigInteger.valueOf(200L)),
+                     Arrays.asList(Replica.full(n3), Replica.full(n1), Replica.witness(n2)));
+        replicas.put(Range.openClosed(BigInteger.valueOf(200L), Partitioner.Murmur3Partitioner.maxToken()),
+                     Arrays.asList(Replica.full(n1), Replica.full(n2), Replica.witness(n3)));
+        return replicas;
+    }
+
+    private static CassandraRing witnessRing()
+    {
         return new CassandraRing(Partitioner.Murmur3Partitioner, "test",
                                  new ReplicationFactor(ImmutableMap.of(
                                  "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
                                  "dc1", "3/1")),
-                                 WITNESS_RING_INSTANCES, witnessRingReplicas(), witnesses);
+                                 WITNESS_RING_INSTANCES, witnessRingReplicas());
     }
 
     private static Set<String> fullReplicaNamesAt(CassandraRing ring, long token)
     {
         Set<String> names = new TreeSet<>();
         Range<BigInteger> point = Range.closed(BigInteger.valueOf(token), BigInteger.valueOf(token));
-        ring.getFullReplicaSubRanges(point).asMapOfRanges().values()
-            .forEach(replicas -> replicas.forEach(instance -> names.add(instance.nodeName())));
+        ring.getReplicaSubRanges(point).asMapOfRanges().values()
+            .forEach(replicas -> replicas.stream()
+                                         .filter(Replica::isFull)
+                                         .forEach(replica -> names.add(replica.instance().nodeName())));
         return names;
     }
 
@@ -871,16 +878,28 @@ public class CassandraRingTests
     }
 
     @Test
+    public void testReplicaSubRangesMarkEachRangesWitness()
+    {
+        // One lookup gives the whole range: every replica, in token order, and which of them is the witness
+        CassandraInstance n1 = WITNESS_RING_INSTANCES.get(0);
+        CassandraInstance n2 = WITNESS_RING_INSTANCES.get(1);
+        CassandraInstance n3 = WITNESS_RING_INSTANCES.get(2);
+        Range<BigInteger> point = Range.closed(BigInteger.valueOf(50L), BigInteger.valueOf(50L));
+        assertThat(witnessRing().getReplicaSubRanges(point).asMapOfRanges().values())
+        .containsExactly(Arrays.asList(Replica.witness(n1), Replica.full(n2), Replica.full(n3)));
+    }
+
+    @Test
     public void testFullReplicasSpanningSeveralRangesExcludeEachRangesOwnWitness()
     {
         // A Spark partition usually covers more than one Cassandra range, each with a different witness
         Range<BigInteger> partition = Range.openClosed(BigInteger.valueOf(-10L), BigInteger.valueOf(150L));
-        Map<Range<BigInteger>, List<CassandraInstance>> subRanges = witnessRing().getFullReplicaSubRanges(partition)
-                                                                                 .asMapOfRanges();
+        Map<Range<BigInteger>, List<Replica>> subRanges = witnessRing().getReplicaSubRanges(partition).asMapOfRanges();
         Map<BigInteger, Set<String>> namesByUpperBound = new TreeMap<>();
         subRanges.forEach((range, replicas) -> namesByUpperBound.put(range.upperEndpoint(),
                                                                      replicas.stream()
-                                                                             .map(CassandraInstance::nodeName)
+                                                                             .filter(Replica::isFull)
+                                                                             .map(replica -> replica.instance().nodeName())
                                                                              .collect(Collectors.toCollection(TreeSet::new))));
         assertThat(namesByUpperBound).containsOnly(entry(BigInteger.ZERO, new TreeSet<>(Arrays.asList("n1", "n2"))),
                                                    entry(BigInteger.valueOf(100L), new TreeSet<>(Arrays.asList("n2", "n3"))),
@@ -905,10 +924,14 @@ public class CassandraRingTests
                                                   "dc1", "3")),
                                                   WITNESS_RING_INSTANCES);
         assertThat(derived.hasWitnesses()).isFalse();
-        assertThat(derived.getFullReplicaSubRanges(Range.openClosed(Partitioner.Murmur3Partitioner.minToken(),
-                                                                    Partitioner.Murmur3Partitioner.maxToken())))
-        .isEqualTo(derived.getSubRanges(Range.openClosed(Partitioner.Murmur3Partitioner.minToken(),
-                                                         Partitioner.Murmur3Partitioner.maxToken())));
+        Range<BigInteger> wholeRing = Range.openClosed(Partitioner.Murmur3Partitioner.minToken(),
+                                                       Partitioner.Murmur3Partitioner.maxToken());
+        Map<Range<BigInteger>, List<CassandraInstance>> fullReplicas = new LinkedHashMap<>();
+        derived.getReplicaSubRanges(wholeRing).asMapOfRanges().forEach((range, replicas) -> {
+            assertThat(replicas).allMatch(Replica::isFull);
+            fullReplicas.put(range, replicas.stream().map(Replica::instance).collect(Collectors.toList()));
+        });
+        assertThat(fullReplicas).isEqualTo(derived.getSubRanges(wholeRing).asMapOfRanges());
     }
 
     @Test
@@ -952,47 +975,20 @@ public class CassandraRingTests
     }
 
     @Test
-    public void testWitnessThatIsNotAReplicaIsRejected()
+    public void testReplicaListedTwiceForARangeIsRejected()
     {
-        Map<Range<BigInteger>, List<CassandraInstance>> replicas = new LinkedHashMap<>();
+        // A replica listed twice, for example once as full and once as a witness, would be counted twice towards the
+        // consistency level
+        Map<Range<BigInteger>, List<Replica>> replicas = new LinkedHashMap<>();
         replicas.put(Range.openClosed(BigInteger.ZERO, BigInteger.valueOf(100L)),
-                     Arrays.asList(WITNESS_RING_INSTANCES.get(0), WITNESS_RING_INSTANCES.get(1)));
-        Map<Range<BigInteger>, List<CassandraInstance>> witnesses = new LinkedHashMap<>();
-        witnesses.put(Range.openClosed(BigInteger.ZERO, BigInteger.valueOf(100L)),
-                      Collections.singletonList(WITNESS_RING_INSTANCES.get(2)));
+                     Arrays.asList(Replica.full(WITNESS_RING_INSTANCES.get(0)),
+                                   Replica.witness(WITNESS_RING_INSTANCES.get(0))));
         assertThatThrownBy(() -> new CassandraRing(Partitioner.Murmur3Partitioner, "test",
                                                    new ReplicationFactor(ImmutableMap.of(
                                                    "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
                                                    "dc1", "3/1")),
-                                                   WITNESS_RING_INSTANCES, replicas, witnesses))
+                                                   WITNESS_RING_INSTANCES, replicas))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("is not one of its replicas");
-    }
-
-    @Test
-    public void testWitnessForUnknownRangeIsRejected()
-    {
-        Map<Range<BigInteger>, List<CassandraInstance>> witnesses = new LinkedHashMap<>();
-        witnesses.put(Range.openClosed(BigInteger.ZERO, BigInteger.valueOf(50L)),
-                      Collections.singletonList(WITNESS_RING_INSTANCES.get(0)));
-        assertThatThrownBy(() -> new CassandraRing(Partitioner.Murmur3Partitioner, "test",
-                                                   new ReplicationFactor(ImmutableMap.of(
-                                                   "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
-                                                   "dc1", "3/1")),
-                                                   WITNESS_RING_INSTANCES, witnessRingReplicas(), witnesses))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("which has no replicas");
-    }
-
-    @Test
-    public void testWitnessesRequireReportedRanges()
-    {
-        assertThatThrownBy(() -> new CassandraRing(Partitioner.Murmur3Partitioner, "test",
-                                                   new ReplicationFactor(ImmutableMap.of(
-                                                   "class", "org.apache.cassandra.locator.NetworkTopologyStrategy",
-                                                   "dc1", "3/1")),
-                                                   WITNESS_RING_INSTANCES, null, Collections.emptyMap()))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("Cassandra-reported ranges");
+        .hasMessageContaining("appears more than once");
     }
 }

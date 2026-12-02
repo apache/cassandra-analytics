@@ -42,6 +42,7 @@ import org.apache.cassandra.clients.Sidecar;
 import org.apache.cassandra.spark.data.partitioner.CassandraInstance;
 import org.apache.cassandra.spark.data.partitioner.CassandraRing;
 import org.apache.cassandra.spark.data.partitioner.Partitioner;
+import org.apache.cassandra.spark.data.partitioner.Replica;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -336,12 +337,13 @@ class CassandraDataLayerTests
     private static List<String> fullReplicaNames(CassandraRing ring, long token)
     {
         BigInteger point = BigInteger.valueOf(token);
-        return ring.getFullReplicaSubRanges(Range.closed(point, point))
+        return ring.getReplicaSubRanges(Range.closed(point, point))
                    .asMapOfRanges()
                    .values()
                    .stream()
                    .flatMap(List::stream)
-                   .map(CassandraInstance::nodeName)
+                   .filter(Replica::isFull)
+                   .map(replica -> replica.instance().nodeName())
                    .sorted()
                    .collect(Collectors.toList());
     }

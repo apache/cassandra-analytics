@@ -90,6 +90,7 @@ import org.apache.cassandra.spark.data.partitioner.CassandraInstance;
 import org.apache.cassandra.spark.data.partitioner.CassandraRing;
 import org.apache.cassandra.spark.data.partitioner.ConsistencyLevel;
 import org.apache.cassandra.spark.data.partitioner.Partitioner;
+import org.apache.cassandra.spark.data.partitioner.Replica;
 import org.apache.cassandra.spark.data.partitioner.TokenPartitioner;
 import org.apache.cassandra.spark.sparksql.LastModifiedTimestampDecorator;
 import org.apache.cassandra.spark.sparksql.RowBuilder;
@@ -842,15 +843,16 @@ public class CassandraDataLayer extends PartitionedDataLayer implements StartupV
             }
         }
 
-        Map<Range<BigInteger>, List<CassandraInstance>> rangeReplicas = new HashMap<>();
-        Map<Range<BigInteger>, List<CassandraInstance>> rangeWitnesses = new HashMap<>();
+        Map<Range<BigInteger>, List<Replica>> rangeReplicas = new HashMap<>();
+        int numRangesWithWitnesses = 0;
         for (TokenRangeReplicasResponse.ReplicaInfo replicaInfo : topology.readReplicas())
         {
             Range<BigInteger> range = Range.openClosed(new BigInteger(replicaInfo.start()),
                                                        new BigInteger(replicaInfo.end()));
             Map<String, List<String>> witnessesByDatacenter = witnessesByDatacenter(replicationFactor, replicaInfo);
-            List<CassandraInstance> replicas = new ArrayList<>();
-            List<CassandraInstance> witnesses = new ArrayList<>();
+            // Keyed by instance so a replica reported twice is kept once, which would otherwise inflate the per-range
+            // replica count that PartitionedDataLayer uses to decide whether the consistency level is satisfied
+            Map<CassandraInstance, Replica> replicas = new LinkedHashMap<>();
             for (Map.Entry<String, List<String>> byDatacenter : replicaInfo.replicasByDatacenter().entrySet())
             {
                 if (datacenter != null && !datacenter.equalsIgnoreCase(byDatacenter.getKey()))
@@ -876,21 +878,16 @@ public class CassandraDataLayer extends PartitionedDataLayer implements StartupV
                                     replicaKey, nodeName, replicaInfo.start(), replicaInfo.end());
                         continue;
                     }
-                    replicas.add(instance);
-                    if (datacenterWitnesses.contains(replicaKey))
-                    {
-                        witnesses.add(instance);
-                    }
+                    replicas.putIfAbsent(instance, datacenterWitnesses.contains(replicaKey) ? Replica.witness(instance)
+                                                                                          : Replica.full(instance));
                 }
             }
             if (!replicas.isEmpty())
             {
-                // Distinct, because a duplicated replica would inflate the per-range replica count that
-                // PartitionedDataLayer uses to decide whether the consistency level is satisfied
-                rangeReplicas.put(range, replicas.stream().distinct().collect(Collectors.toList()));
-                if (!witnesses.isEmpty())
+                rangeReplicas.put(range, new ArrayList<>(replicas.values()));
+                if (replicas.values().stream().anyMatch(Replica::isWitness))
                 {
-                    rangeWitnesses.put(range, witnesses.stream().distinct().collect(Collectors.toList()));
+                    numRangesWithWitnesses++;
                 }
             }
         }
@@ -904,8 +901,8 @@ public class CassandraDataLayer extends PartitionedDataLayer implements StartupV
         validateCompleteRingCoverage(partitioner, rangeReplicas.keySet());
 
         LOGGER.info("Using token ranges reported by Cassandra keyspace={} numRanges={} numRangesWithWitnesses={} "
-                    + "numInstances={}", keyspace, rangeReplicas.size(), rangeWitnesses.size(), instances.size());
-        return new CassandraRing(partitioner, keyspace, replicationFactor, instances, rangeReplicas, rangeWitnesses);
+                    + "numInstances={}", keyspace, rangeReplicas.size(), numRangesWithWitnesses, instances.size());
+        return new CassandraRing(partitioner, keyspace, replicationFactor, instances, rangeReplicas);
     }
 
     /**

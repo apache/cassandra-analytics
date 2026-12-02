@@ -27,6 +27,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -52,6 +53,7 @@ import org.apache.cassandra.spark.data.partitioner.MultiDCReplicas;
 import org.apache.cassandra.spark.data.partitioner.MultipleReplicas;
 import org.apache.cassandra.spark.data.partitioner.NotEnoughReplicasException;
 import org.apache.cassandra.spark.data.partitioner.Partitioner;
+import org.apache.cassandra.spark.data.partitioner.Replica;
 import org.apache.cassandra.spark.data.partitioner.SingleReplica;
 import org.apache.cassandra.spark.data.partitioner.TokenPartitioner;
 import org.apache.cassandra.spark.sparksql.NoMatchFoundException;
@@ -262,7 +264,8 @@ public abstract class PartitionedDataLayer extends DataLayer
         Map<Range<BigInteger>, List<CassandraInstance>> instRanges;
         // Witness replicas do not hold complete data, so they are never candidates: not as primary, backup or
         // incremental repair primary replicas, and they do not count towards the consistency level
-        Map<Range<BigInteger>, List<CassandraInstance>> subRanges = ring.getFullReplicaSubRanges(range).asMapOfRanges();
+        Map<Range<BigInteger>, List<Replica>> replicaSubRanges = ring.getReplicaSubRanges(range).asMapOfRanges();
+        Map<Range<BigInteger>, List<CassandraInstance>> subRanges = fullReplicas(replicaSubRanges);
         if (partitionKeyFilters.isEmpty())
         {
             instRanges = subRanges;
@@ -293,7 +296,7 @@ public abstract class PartitionedDataLayer extends DataLayer
             {
                 throw exception;
             }
-            Set<CassandraInstance> witnesses = excludedWitnesses(ring, range, instRanges);
+            Set<CassandraInstance> witnesses = excludedWitnesses(range, replicaSubRanges, instRanges.keySet());
             throw new NotEnoughReplicasException(String.format(
             "%s. Only full replicas count, witness replicas are excluded as they do not hold complete data: %s",
             exception.getMessage(),
@@ -302,21 +305,31 @@ public abstract class PartitionedDataLayer extends DataLayer
     }
 
     /**
-     * @return the witness replicas left out of {@code instRanges}, considering only the sub-ranges it contains and,
-     * for a datacenter-local consistency level, only the datacenter being read
+     * @return each sub-range mapped to its full replicas, leaving out the witnesses
      */
-    private Set<CassandraInstance> excludedWitnesses(CassandraRing ring,
-                                                     Range<BigInteger> range,
-                                                     Map<Range<BigInteger>, List<CassandraInstance>> instRanges)
+    private static Map<Range<BigInteger>, List<CassandraInstance>> fullReplicas(Map<Range<BigInteger>, List<Replica>> replicaSubRanges)
     {
-        // Both views are sub-range maps of the same ring, so they share their sub-ranges
-        Map<Range<BigInteger>, List<CassandraInstance>> allReplicas = ring.getSubRanges(range).asMapOfRanges();
+        Map<Range<BigInteger>, List<CassandraInstance>> result = new LinkedHashMap<>();
+        replicaSubRanges.forEach((subRange, replicas) -> result.put(subRange, replicas.stream()
+                                                                                      .filter(Replica::isFull)
+                                                                                      .map(Replica::instance)
+                                                                                      .collect(Collectors.toList())));
+        return result;
+    }
+
+    /**
+     * @return the witness replicas of {@code subRanges}, considering, for a datacenter-local consistency level, only
+     * the datacenter being read
+     */
+    private Set<CassandraInstance> excludedWitnesses(Range<BigInteger> range,
+                                                     Map<Range<BigInteger>, List<Replica>> replicaSubRanges,
+                                                     Set<Range<BigInteger>> subRanges)
+    {
         Set<CassandraInstance> witnesses = new HashSet<>();
-        instRanges.forEach((subRange, fullReplicas) -> {
-            Set<CassandraInstance> subRangeWitnesses = new HashSet<>(allReplicas.getOrDefault(subRange, Collections.emptyList()));
-            fullReplicas.forEach(subRangeWitnesses::remove);
-            witnesses.addAll(subRangeWitnesses);
-        });
+        subRanges.forEach(subRange -> replicaSubRanges.getOrDefault(subRange, Collections.emptyList())
+                                                      .stream()
+                                                      .filter(Replica::isWitness)
+                                                      .forEach(replica -> witnesses.add(replica.instance())));
         return rangesToReplicas(consistencyLevel, datacenter,
                                 Collections.singletonMap(range, new ArrayList<>(witnesses)));
     }
