@@ -906,18 +906,17 @@ public class CassandraDataLayer extends PartitionedDataLayer implements StartupV
     }
 
     /**
-     * Returns the witness replicas the Sidecar reported for a range, after checking them against the replication
-     * factor.
+     * Returns the witness replicas the Sidecar reported for a range.
      * <p>
      * A keyspace with transient replicas must have its witnesses reported: a witness does not hold complete data, so
      * without knowing which replica is the witness the reader could select it and silently return incomplete
-     * results. Failing is the only safe option.
+     * results. Failing is the only safe option. The Sidecar checks the witnesses it reports against the replication
+     * factor, so they are not checked again here.
      *
      * @param replicationFactor the keyspace replication factor
      * @param replicaInfo       the replicas of one token range
      * @return datacenter to witness replicas, empty when the range has none
-     * @throws IllegalStateException when witnesses are expected but not reported, or do not match the replication
-     *                               factor
+     * @throws IllegalStateException when the keyspace has witnesses but the Sidecar does not report them
      */
     @VisibleForTesting
     static Map<String, List<String>> witnessesByDatacenter(ReplicationFactor replicationFactor,
@@ -936,75 +935,7 @@ public class CassandraDataLayer extends PartitionedDataLayer implements StartupV
             }
             return Collections.emptyMap();
         }
-
-        // Every datacenter must report exactly as many witnesses as Cassandra assigns to the range. Too few is as
-        // unsafe as too many: an unreported witness would be read as a full replica.
-        Set<String> datacenters = new HashSet<>(replicaInfo.replicasByDatacenter().keySet());
-        datacenters.addAll(witnessesByDatacenter.keySet());
-        int totalReplicas = 0;
-        int totalWitnesses = 0;
-        for (String datacenter : datacenters)
-        {
-            List<String> witnesses = witnessesByDatacenter.getOrDefault(datacenter, Collections.emptyList());
-            List<String> replicas = replicaInfo.replicasByDatacenter().getOrDefault(datacenter, Collections.emptyList());
-            for (String witness : witnesses)
-            {
-                if (!replicas.contains(witness))
-                {
-                    throw new IllegalStateException(String.format(
-                    "Sidecar reported witness %s for range (%s, %s] in datacenter %s, but it is not one of the "
-                    + "range's replicas %s", witness, replicaInfo.start(), replicaInfo.end(), datacenter, replicas));
-                }
-            }
-            int numReplicas = (int) replicas.stream().distinct().count();
-            int numWitnesses = (int) witnesses.stream().distinct().count();
-            if (replicationFactor.getReplicationStrategy() == ReplicationFactor.ReplicationStrategy.NetworkTopologyStrategy)
-            {
-                ReplicationFactor.ReplicaCounts counts = replicationFactor.getReplication().get(datacenter);
-                int expected = counts == null ? 0 : expectedWitnesses(counts.allReplicas(), counts.transientReplicas(), numReplicas);
-                checkWitnessCount(replicaInfo, "datacenter " + datacenter, numWitnesses, expected);
-            }
-            totalReplicas += numReplicas;
-            totalWitnesses += numWitnesses;
-        }
-        if (replicationFactor.getReplicationStrategy() != ReplicationFactor.ReplicationStrategy.NetworkTopologyStrategy)
-        {
-            checkWitnessCount(replicaInfo, "the cluster", totalWitnesses,
-                              expectedWitnesses(replicationFactor.getTotalReplicationFactor(),
-                                                replicationFactor.getTransientReplicationFactor(),
-                                                totalReplicas));
-        }
         return witnessesByDatacenter;
-    }
-
-    /**
-     * Mirrors how Cassandra assigns witnesses ({@code NetworkTopologyStrategy.DatacenterEndpoints}): the configured
-     * count, reduced by however many replicas the datacenter could not provide because it has fewer nodes than its
-     * replication factor.
-     *
-     * @param allReplicas       the configured number of replicas, witnesses included
-     * @param transientReplicas the configured number of witnesses
-     * @param actualReplicas    the number of replicas Cassandra reported for the range
-     * @return the number of those replicas that must be witnesses
-     */
-    @VisibleForTesting
-    static int expectedWitnesses(int allReplicas, int transientReplicas, int actualReplicas)
-    {
-        int missingReplicas = Math.max(allReplicas - actualReplicas, 0);
-        return Math.max(transientReplicas - missingReplicas, 0);
-    }
-
-    private static void checkWitnessCount(TokenRangeReplicasResponse.ReplicaInfo replicaInfo,
-                                          String scope,
-                                          int reported,
-                                          int expected)
-    {
-        if (reported != expected)
-        {
-            throw new IllegalStateException(String.format(
-            "Sidecar reported %d witnesses for range (%s, %s] in %s, but the replication factor requires %d",
-            reported, replicaInfo.start(), replicaInfo.end(), scope, expected));
-        }
     }
 
     /**
