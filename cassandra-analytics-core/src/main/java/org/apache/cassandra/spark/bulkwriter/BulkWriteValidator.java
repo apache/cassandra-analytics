@@ -127,8 +127,7 @@ public class BulkWriteValidator
     {
         return replicas.stream()
                        .distinct()
-                       .filter(instance -> !failedInstances.contains(instance))
-                       .filter(instance -> !instance.nodeState().isPending)
+                       .filter(instance -> !instance.nodeState().isPending && !failedInstances.contains(instance))
                        .collect(Collectors.toList());
     }
 
