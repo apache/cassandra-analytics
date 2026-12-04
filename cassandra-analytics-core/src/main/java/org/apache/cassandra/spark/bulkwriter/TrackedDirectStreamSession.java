@@ -95,9 +95,7 @@ public class TrackedDirectStreamSession extends DirectStreamSession
      */
     private RingInstance pickCoordinator(List<RingInstance> candidates)
     {
-        List<RingInstance> shuffled = new ArrayList<>(candidates);
-        Collections.shuffle(shuffled);
-        return shuffled.get(0);
+        return candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
     }
 
     /**
