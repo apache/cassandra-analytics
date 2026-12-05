@@ -60,10 +60,13 @@ import com.esotericsoftware.kryo.Serializer;
 import org.apache.cassandra.analytics.reader.common.IndexIterator;
 import org.apache.cassandra.analytics.stats.Stats;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
@@ -497,7 +500,7 @@ public class CassandraBridgeImplementation extends CassandraBridge
     }
 
     @Override
-    public long lastRepairTime(String keyspace, String table, SSTable ssTable) throws IOException
+    public SSTableRepairMetadata repairMetadata(@NotNull String keyspace, @NotNull String table, @NotNull SSTable ssTable) throws IOException
     {
         Map<MetadataType, MetadataComponent> componentMap = ReaderUtils.deserializeStatsMetadata(keyspace, table, ssTable, EnumSet.of(MetadataType.STATS));
         StatsMetadata statsMetadata = (StatsMetadata) componentMap.get(MetadataType.STATS);
@@ -505,21 +508,31 @@ public class CassandraBridgeImplementation extends CassandraBridge
         {
             throw new IllegalStateException("Could not read StatsMetadata");
         }
-        return statsMetadata.repairedAt;
+        UUID pendingRepair = statsMetadata.pendingRepair == null ? null : statsMetadata.pendingRepair.asUUID();
+        return new SSTableRepairMetadata(statsMetadata.repairedAt, pendingRepair, statsMetadata.isTransient);
     }
 
     @Override
-    public List<Boolean> overlaps(SSTable ssTable,
-                                  Partitioner partitioner,
-                                  int minIndexInterval,
-                                  int maxIndexInterval,
-                                  List<TokenRange> ranges)
+    protected boolean primaryIndexContainsRange(@NotNull Partitioner partitioner,
+                                                @NotNull String keyspace,
+                                                @NotNull String table,
+                                                @NotNull SSTable ssTable,
+                                                int minIndexInterval,
+                                                int maxIndexInterval,
+                                                @NotNull TokenRange range) throws IOException
     {
-        SSTableSummary summary = getSSTableSummary(partitioner, ssTable, minIndexInterval, maxIndexInterval);
-        TokenRange sstableRange = TokenRange.closed(summary.firstToken, summary.lastToken);
-        return ranges.stream()
-                     .map(range -> range.isConnected(sstableRange))
-                     .collect(Collectors.toList());
+        IPartitioner iPartitioner = getPartitioner(partitioner);
+        if (ssTable.isBtiFormat())
+        {
+            Descriptor descriptor = ReaderUtils.constructDescriptor(keyspace, table, ssTable);
+            return BtiReaderUtils.primaryIndexContainsRange(ssTable, iPartitioner, descriptor, 1.0, range);
+        }
+        return ReaderUtils.primaryIndexContainsRange(ssTable,
+                                                     iPartitioner,
+                                                     range,
+                                                     minIndexInterval,
+                                                     maxIndexInterval,
+                                                     Stats.DoNothingStats.INSTANCE);
     }
 
     @Override
@@ -961,6 +974,45 @@ public class CassandraBridgeImplementation extends CassandraBridge
     }
 
     @Override
+    public void sstableToJson(@NotNull Partitioner partitioner,
+                              @NotNull String keyspace,
+                              @NotNull String createStmt,
+                              @NotNull Set<String> udtStatements,
+                              @NotNull Path dataDbFile,
+                              @NotNull Collection<ByteBuffer> partitionKeys,
+                              boolean rawTime,
+                              @NotNull OutputStream out) throws IOException
+    {
+        if (!Files.exists(dataDbFile))
+        {
+            throw new FileNotFoundException("Cannot find file " + dataDbFile.toAbsolutePath());
+        }
+        File file = new File(dataDbFile.toFile());
+        if (!Descriptor.isValidFile(file))
+        {
+            throw new IOException("Invalid sstable file " + dataDbFile);
+        }
+
+        TableMetadata metadata = new SchemaBuilder(createStmt, keyspace, ReplicationFactor.simpleStrategy(1),
+                                                   partitioner, types -> udtStatements, null, 0, false).tableMetaData();
+        TableMetadataRef metadataRef = TableMetadataRef.forOfflineTools(metadata);
+
+        Descriptor descriptor = Descriptor.fromFileWithComponent(file, false).left;
+        SSTableReader ssTable = SSTableReader.openNoValidation(null, descriptor, metadataRef);
+        try (ISSTableScanner scanner = partitionKeys.isEmpty()
+                                       ? ssTable.getScanner()
+                                       : ssTable.getScanner(keyBounds(metadata.partitioner, partitionKeys).iterator()))
+        {
+            Stream<UnfilteredRowIterator> partitions = Util.iterToStream(scanner);
+            JsonTransformer.toJson(scanner, partitions, rawTime, metadata, out);
+        }
+        finally
+        {
+            ssTable.selfRef().release();
+        }
+    }
+
+    @Override
     @VisibleForTesting
     public Object toTupleValue(CqlField.CqlTuple type, Object[] values)
     {
@@ -1055,5 +1107,16 @@ public class CassandraBridgeImplementation extends CassandraBridge
     {
         // note that descriptor.baseFilename() contains the directory portion in the string. We do not include the directory portion
         return descriptor.baseFile().name();
+    }
+
+    private static List<AbstractBounds<PartitionPosition>> keyBounds(IPartitioner partitioner,
+                                                                     Collection<ByteBuffer> partitionKeys)
+    {
+        return partitionKeys.stream()
+                            .map(partitioner::decorateKey)
+                            .sorted()
+                            .map(DecoratedKey::getToken)
+                            .map(token -> (AbstractBounds<PartitionPosition>) new Bounds<>(token.minKeyBound(), token.maxKeyBound()))
+                            .collect(Collectors.toList());
     }
 }

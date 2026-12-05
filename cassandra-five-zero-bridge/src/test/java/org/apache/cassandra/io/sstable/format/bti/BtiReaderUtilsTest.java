@@ -22,7 +22,9 @@ package org.apache.cassandra.io.sstable.format.bti;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -33,6 +35,7 @@ import org.apache.cassandra.bridge.CassandraBridgeImplementation;
 import org.apache.cassandra.bridge.CassandraVersion;
 import org.apache.cassandra.bridge.TokenRange;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.spark.data.SSTable;
@@ -279,5 +282,97 @@ public class BtiReaderUtilsTest
                     throw new RuntimeException(exception);
                 }
             });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    public void testPrimaryIndexContainsRange(boolean compression)
+    {
+        // Only test BTI format for Cassandra 5.0+
+        assumeThat(CassandraVersion.configuredSSTableFormat()).isEqualTo("bti");
+
+        qt().forAll(arbitrary().enumValues(Partitioner.class))
+            .checkAssert(partitioner -> {
+                try (TemporaryDirectory directory = new TemporaryDirectory())
+                {
+                    // Write a BTI SSTable whose partition keys are the integers [0, ROWS)
+                    TestSchema schema = TestSchema.basic(BRIDGE, builder -> builder.withCompression(compression));
+                    schema.writeSSTable(directory, BRIDGE, partitioner, writer -> {
+                        for (int row = 0; row < ROWS; row++)
+                        {
+                            for (int column = 0; column < COLUMNS; column++)
+                            {
+                                writer.write(row, column, row + column);
+                            }
+                        }
+                    });
+                    assertThat(TestSSTable.countIn(directory.path())).isEqualTo(1);
+
+                    SSTable sstable = TestSSTable.firstIn(directory.path());
+                    Descriptor descriptor = ReaderUtils.constructDescriptor(schema.keyspace, schema.table, sstable);
+                    IPartitioner iPartitioner = CassandraBridgeImplementation.getPartitioner(partitioner);
+
+                    // Every partition token this SSTable holds, in ascending order
+                    List<BigInteger> tokens = new ArrayList<>(ROWS);
+                    for (int row = 0; row < ROWS; row++)
+                    {
+                        tokens.add(BRIDGE.hash(partitioner, Int32Type.instance.decompose(row)));
+                    }
+                    Collections.sort(tokens);
+                    BigInteger min = tokens.get(0);
+                    BigInteger max = tokens.get(tokens.size() - 1);
+
+                    // Widest gap between adjacent partition tokens, for the "inside the span but empty" case
+                    int gapIndex = 0;
+                    BigInteger widest = BigInteger.ZERO;
+                    for (int i = 0; i < tokens.size() - 1; i++)
+                    {
+                        BigInteger gap = tokens.get(i + 1).subtract(tokens.get(i));
+                        if (gap.compareTo(widest) > 0)
+                        {
+                            widest = gap;
+                            gapIndex = i;
+                        }
+                    }
+
+                    assertThat(containsRange(sstable, iPartitioner, descriptor, TokenRange.openClosed(min.subtract(BigInteger.ONE), max)))
+                    .as("A range spanning the full first-to-last token span holds every partition")
+                    .isTrue();
+
+                    assertThat(containsRange(sstable, iPartitioner, descriptor, TokenRange.openClosed(partitioner.minToken(), min.subtract(BigInteger.ONE))))
+                    .as("A range disjoint from the span, entirely below the first token holds nothing")
+                    .isFalse();
+
+                    assertThat(containsRange(sstable, iPartitioner, descriptor, TokenRange.openClosed(max, partitioner.maxToken())))
+                    .as("A range disjoint from the span, entirely above the last token holds nothing")
+                    .isFalse();
+
+                    BigInteger t = tokens.get(tokens.size() / 2);
+                    assertThat(containsRange(sstable, iPartitioner, descriptor, TokenRange.openClosed(t.subtract(BigInteger.ONE), t)))
+                    .as("A single existing token t is in (t-1, t]")
+                    .isTrue();
+                    assertThat(containsRange(sstable, iPartitioner, descriptor, TokenRange.openClosed(t, t)))
+                    .as("But not in (t, t]")
+                    .isFalse();
+
+                    TokenRange gapRange = TokenRange.openClosed(tokens.get(gapIndex),
+                                                                tokens.get(gapIndex + 1).subtract(BigInteger.ONE));
+                    assertThat(containsRange(sstable, iPartitioner, descriptor, gapRange))
+                    .as("A range inside the span but in a gap between adjacent partitions holds nothing")
+                    .isFalse();
+                }
+                catch (IOException exception)
+                {
+                    throw new RuntimeException(exception);
+                }
+            });
+    }
+
+    private static boolean containsRange(SSTable sstable,
+                                        IPartitioner partitioner,
+                                        Descriptor descriptor,
+                                        TokenRange range) throws IOException
+    {
+        return BtiReaderUtils.primaryIndexContainsRange(sstable, partitioner, descriptor, 1.0, range);
     }
 }

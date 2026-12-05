@@ -226,6 +226,44 @@ final class IndexDbUtils
     }
 
     /**
+     * Determine whether Index.db lists at least one partition whose token falls inside {@code range}.
+     *
+     * @param in                Index.db input stream
+     * @param partitioner       partitioner
+     * @param range             non-wrapping, open-closed token range to test
+     * @param stats             stats instance
+     * @param searchStartOffset offset into Index.db to start reading from, at or before the first entry that
+     *                          could be inside the range (see {@link SummaryDbUtils#findIndexOffsetInSummary})
+     * @return {@code true} if some partition listed in Index.db has a token inside {@code range}
+     * @throws IOException IOException reading index file
+     */
+    static boolean containsTokenInRange(@NotNull DataInputStream in,
+                                        @NotNull IPartitioner partitioner,
+                                        @NotNull TokenRange range,
+                                        @NotNull Stats stats,
+                                        long searchStartOffset) throws IOException
+    {
+        try
+        {
+            ByteBufferUtils.skipFully(in, searchStartOffset);
+            BigInteger keyToken;
+            // CHECKSTYLE IGNORE: An idiomatic way to read input streams
+            while (isLessThan(keyToken = readNextToken(partitioner, in, stats), range))
+            {
+                // Keep skipping until we reach the first partition at or past the range's lower bound
+                ReaderUtils.readPosition(in);
+                ReaderUtils.skipPromotedIndex(in);
+            }
+            return range.contains(keyToken);
+        }
+        catch (EOFException ignore)
+        {
+            // Reached the end of Index.db without finding a partition at or past the lower bound
+            return false;
+        }
+    }
+
+    /**
      * @param keyToken key token read from Index.db
      * @param range    spark worker token range
      * @return true if keyToken is not enclosed in the range and less than all values in the range

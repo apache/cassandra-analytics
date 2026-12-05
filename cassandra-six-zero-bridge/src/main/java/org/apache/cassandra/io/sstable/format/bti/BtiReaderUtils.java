@@ -126,6 +126,46 @@ public class BtiReaderUtils
         return exists.get();
     }
 
+    /**
+     * Determine whether this {@code sstable} holds at least one partition whose token falls inside {@code tokenRange},
+     * by seeking the partition index trie to the first partition at or past the range's lower bound. No schema is
+     * necessary because we rely on the partition index.
+     *
+     * @param sstable        the SSTable to search
+     * @param partitioner    partitioner the SSTable was written with
+     * @param descriptor     SSTable descriptor
+     * @param crcCheckChance crc check chance
+     * @param tokenRange     non-wrapping, open-closed token range to test
+     * @return true if some partition in this SSTable has a token inside {@code tokenRange}
+     * @throws IOException if the partition index could not be read
+     */
+    public static boolean primaryIndexContainsRange(@NotNull SSTable sstable,
+                                                    @NotNull IPartitioner partitioner,
+                                                    @NotNull Descriptor descriptor,
+                                                    double crcCheckChance,
+                                                    @NotNull TokenRange tokenRange) throws IOException
+    {
+        AtomicBoolean contains = new AtomicBoolean(false);
+        withPartitionIndex(sstable, descriptor, partitioner, crcCheckChance,
+                           (dataFileHandle, partitionFileHandle, rowFileHandle, partitionIndex) -> {
+                               Token start = TokenUtils.bigIntegerToToken(partitioner, tokenRange.firstEnclosedValue());
+                               Token end = TokenUtils.bigIntegerToToken(partitioner, tokenRange.upperEndpoint());
+                               try (PartitionIterator iter = PartitionIterator.create(partitionIndex, partitioner,
+                                                                                      rowFileHandle, dataFileHandle,
+                                                                                      start.minKeyBound(), -1,
+                                                                                      end.maxKeyBound(), -1,
+                                                                                      descriptor.version))
+                               {
+                                   DecoratedKey key = iter.decoratedKey();
+                                   if (key != null)
+                                   {
+                                       contains.set(tokenRange.contains(TokenUtils.tokenToBigInteger(key.getToken())));
+                                   }
+                               }
+                           });
+        return contains.get();
+    }
+
     @Nullable
     public static Long startOffsetInDataFile(@NotNull SSTable ssTable,
                                              @NotNull TableMetadata metadata,
@@ -149,6 +189,8 @@ public class BtiReaderUtils
                                                 .setComponents(indexComponents)
                                                 .setTableMetadataRef(metadataRef)
                                                 .setFilter(FilterFactory.AlwaysPresent)
+                                                .setFirst(partitionIndex.firstKey())
+                                                .setLast(partitionIndex.lastKey())
                                                 .build(null, false, false);
                 try
                 {

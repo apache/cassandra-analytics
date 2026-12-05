@@ -19,6 +19,7 @@
 
 package org.apache.cassandra.spark.reader;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -44,6 +45,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import org.apache.cassandra.bridge.BloomFilter;
 import org.apache.cassandra.bridge.CassandraBridge;
+import org.apache.cassandra.bridge.SSTableRepairMetadata;
 import org.apache.cassandra.bridge.SSTableSummary;
 import org.apache.cassandra.bridge.TokenRange;
 import org.apache.cassandra.spark.TestUtils;
@@ -77,7 +79,16 @@ public class CassandraBridgeUtilTests
 
             try
             {
-                assertThat(bridge.lastRepairTime("ks", "tb", TestSSTable.firstIn(testDir))).isEqualTo(0);
+                SSTable sstable = TestSSTable.firstIn(testDir);
+                assertThat(bridge.lastRepairTime("ks", "tb", sstable)).isEqualTo(0);
+
+                // A freshly written SSTable has never been repaired
+                SSTableRepairMetadata repairMetadata = bridge.repairMetadata("ks", "tb", sstable);
+                assertThat(repairMetadata.repairedAt).isEqualTo(SSTableRepairMetadata.UNREPAIRED);
+                assertThat(repairMetadata.isRepaired()).isFalse();
+                assertThat(repairMetadata.pendingRepair).isNull();
+                assertThat(repairMetadata.isPendingRepair()).isFalse();
+                assertThat(repairMetadata.isTransient()).isFalse();
             }
             catch (IOException e)
             {
@@ -136,33 +147,48 @@ public class CassandraBridgeUtilTests
             assertThat(TestSSTable.allIn(testDir)).hasSize(1);
 
             TestSSTable ssTable = (TestSSTable) TestSSTable.firstIn(testDir);
-            List<TokenRange> testRanges = Arrays.asList(
-            TokenRange.openClosed(sortedTokens.get(0), sortedTokens.get(0)),
-            TokenRange.closed(sortedTokens.get(0), sortedTokens.get(1)),
-            TokenRange.closed(sortedTokens.get(0), sortedTokens.get(2)),
-            TokenRange.openClosed(sortedTokens.get(1), sortedTokens.get(1)),
-            TokenRange.closed(sortedTokens.get(1), sortedTokens.get(2)),
-            TokenRange.openClosed(sortedTokens.get(2), sortedTokens.get(2).add(BigInteger.ONE)) // out of range
-            );
+            BigInteger first = sortedTokens.get(0);
+            BigInteger middle = sortedTokens.get(1);
+            BigInteger last = sortedTokens.get(2);
+
+            List<TokenRange> testRanges = new ArrayList<>(Arrays.asList(TokenRange.openClosed(first, first),
+                                                                        TokenRange.closed(first, middle),
+                                                                        TokenRange.closed(first, last),
+                                                                        TokenRange.openClosed(middle, middle),
+                                                                        TokenRange.closed(middle, last),
+                                                                        // entirely above the last token
+                                                                        TokenRange.openClosed(last, last.add(BigInteger.ONE))
+            ));
+            List<Boolean> expected = new ArrayList<>(Arrays.asList(false, true, true, false, true, false));
+
+            // A range that lies inside the SSTable's first-to-last span, and so passes
+            // the bounds check, but holds none of its partitions.
+            if (middle.subtract(first).compareTo(BigInteger.TWO) > 0)
+            {
+                testRanges.add(TokenRange.openClosed(first, middle.subtract(BigInteger.ONE)));
+                expected.add(false);
+            }
+            if (last.subtract(middle).compareTo(BigInteger.TWO) > 0)
+            {
+                testRanges.add(TokenRange.openClosed(middle, last.subtract(BigInteger.ONE)));
+                expected.add(false);
+            }
 
             Path summaryDbFile = ssTable.fileComponentPath(FileType.SUMMARY);
             for (int j = 0; j < 2; j++) // loop around after deleting Summary.db file to verify we can check using Index.db file
             {
                 SSTableSummary summary = bridge.getSSTableSummary(partitioner, ssTable, 128, 256);
-                assertThat(summary.firstToken).isEqualTo(sortedTokens.get(0));
-                assertThat(summary.lastToken).isEqualTo(sortedTokens.get(2));
+                assertThat(summary.firstToken).isEqualTo(first);
+                assertThat(summary.lastToken).isEqualTo(last);
                 TokenRange sstableRange = TokenRange.closed(summary.firstToken, summary.lastToken);
                 for (BigInteger token : sortedTokens)
                 {
                     assertThat(sstableRange.contains(token)).isTrue();
                 }
-                List<Boolean> result = bridge.overlaps(ssTable, partitioner, 128, 256, testRanges);
+                List<Boolean> result = bridge.overlaps(ssTable, partitioner, schema.keyspace, schema.table,
+                                                       128, 256, testRanges);
 
-                assertThat(result).hasSize(testRanges.size());
-                for (int i = 0; i < result.size(); i++)
-                {
-                    assertThat(result.get(i)).isEqualTo(i < result.size() - 1);
-                }
+                assertThat(result).containsExactlyElementsOf(expected);
 
                 // delete Summary.db file and check we can read the Index.db file too.
                 // The summary component does not exist (i.e. null) if SSTable is in BTI format
@@ -275,6 +301,44 @@ public class CassandraBridgeUtilTests
             }
         }
         );
+    }
+
+    @Test
+    public void testSstableDump()
+    {
+        runTest((partitioner, bridge, schema, testDir) -> {
+            // Write a handful of single-column partitions
+            List<String> keys = IntStream.range(0, 10)
+                                         .mapToObj(i -> randomAlphanumeric(32))
+                                         .collect(Collectors.toList());
+            writeSSTable(partitioner, bridge, schema, testDir,
+                         (writer) -> keys.forEach(key -> writer.write(key, randomAlphanumeric(32), randomAlphanumeric(32))));
+            Path dataDbFile = TestSSTable.firstIn(testDir, FileType.DATA);
+
+            // Serialize a single partition: only that key's data should be present
+            String target = keys.get(0);
+            ByteBuffer targetKey = bridge.encodePartitionKey(partitioner, schema.keyspace, schema.createStatement,
+                                                            Collections.singletonList(target));
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            bridge.sstableToJson(partitioner, schema.keyspace, schema.createStatement, Collections.emptySet(),
+                                 dataDbFile, Collections.singletonList(targetKey), false, out);
+            String json = out.toString();
+            assertThat(json).contains(target);
+            for (String other : keys.subList(1, keys.size()))
+            {
+                assertThat(json).doesNotContain(other);
+            }
+
+            // An empty key set serializes the whole SSTable
+            ByteArrayOutputStream all = new ByteArrayOutputStream();
+            bridge.sstableToJson(partitioner, schema.keyspace, schema.createStatement, Collections.emptySet(),
+                                 dataDbFile, Collections.emptyList(), false, all);
+            String allJson = all.toString();
+            for (String key : keys)
+            {
+                assertThat(allJson).contains(key);
+            }
+        });
     }
 
     /* test utils */
