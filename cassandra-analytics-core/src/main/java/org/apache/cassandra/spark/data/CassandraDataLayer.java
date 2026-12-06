@@ -90,6 +90,7 @@ import org.apache.cassandra.spark.data.partitioner.CassandraInstance;
 import org.apache.cassandra.spark.data.partitioner.CassandraRing;
 import org.apache.cassandra.spark.data.partitioner.ConsistencyLevel;
 import org.apache.cassandra.spark.data.partitioner.Partitioner;
+import org.apache.cassandra.spark.data.partitioner.Replica;
 import org.apache.cassandra.spark.data.partitioner.TokenPartitioner;
 import org.apache.cassandra.spark.sparksql.LastModifiedTimestampDecorator;
 import org.apache.cassandra.spark.sparksql.RowBuilder;
@@ -842,18 +843,24 @@ public class CassandraDataLayer extends PartitionedDataLayer implements StartupV
             }
         }
 
-        Map<Range<BigInteger>, List<CassandraInstance>> rangeReplicas = new HashMap<>();
+        Map<Range<BigInteger>, List<Replica>> rangeReplicas = new HashMap<>();
+        int numRangesWithWitnesses = 0;
         for (TokenRangeReplicasResponse.ReplicaInfo replicaInfo : topology.readReplicas())
         {
             Range<BigInteger> range = Range.openClosed(new BigInteger(replicaInfo.start()),
                                                        new BigInteger(replicaInfo.end()));
-            List<CassandraInstance> replicas = new ArrayList<>();
+            Map<String, List<String>> witnessesByDatacenter = witnessesByDatacenter(replicationFactor, replicaInfo);
+            // Keyed by instance so a replica reported twice is kept once, which would otherwise inflate the per-range
+            // replica count that PartitionedDataLayer uses to decide whether the consistency level is satisfied
+            Map<CassandraInstance, Replica> replicas = new LinkedHashMap<>();
             for (Map.Entry<String, List<String>> byDatacenter : replicaInfo.replicasByDatacenter().entrySet())
             {
                 if (datacenter != null && !datacenter.equalsIgnoreCase(byDatacenter.getKey()))
                 {
                     continue;
                 }
+                List<String> datacenterWitnesses = witnessesByDatacenter.getOrDefault(byDatacenter.getKey(),
+                                                                                      Collections.emptyList());
                 for (String replicaKey : byDatacenter.getValue())
                 {
                     // Replicas are identified by "address:port", while instances built from the ring are keyed by
@@ -871,14 +878,17 @@ public class CassandraDataLayer extends PartitionedDataLayer implements StartupV
                                     replicaKey, nodeName, replicaInfo.start(), replicaInfo.end());
                         continue;
                     }
-                    replicas.add(instance);
+                    replicas.putIfAbsent(instance, datacenterWitnesses.contains(replicaKey) ? Replica.witness(instance)
+                                                                                          : Replica.full(instance));
                 }
             }
             if (!replicas.isEmpty())
             {
-                // Distinct, because a duplicated replica would inflate the per-range replica count that
-                // PartitionedDataLayer uses to decide whether the consistency level is satisfied
-                rangeReplicas.put(range, replicas.stream().distinct().collect(Collectors.toList()));
+                rangeReplicas.put(range, new ArrayList<>(replicas.values()));
+                if (replicas.values().stream().anyMatch(Replica::isWitness))
+                {
+                    numRangesWithWitnesses++;
+                }
             }
         }
 
@@ -890,9 +900,42 @@ public class CassandraDataLayer extends PartitionedDataLayer implements StartupV
 
         validateCompleteRingCoverage(partitioner, rangeReplicas.keySet());
 
-        LOGGER.info("Using token ranges reported by Cassandra keyspace={} numRanges={} numInstances={}",
-                    keyspace, rangeReplicas.size(), instances.size());
+        LOGGER.info("Using token ranges reported by Cassandra keyspace={} numRanges={} numRangesWithWitnesses={} "
+                    + "numInstances={}", keyspace, rangeReplicas.size(), numRangesWithWitnesses, instances.size());
         return new CassandraRing(partitioner, keyspace, replicationFactor, instances, rangeReplicas);
+    }
+
+    /**
+     * Returns the witness replicas the Sidecar reported for a range.
+     * <p>
+     * A keyspace with transient replicas must have its witnesses reported: a witness does not hold complete data, so
+     * without knowing which replica is the witness the reader could select it and silently return incomplete
+     * results. Failing is the only safe option. The Sidecar checks the witnesses it reports against the replication
+     * factor, so they are not checked again here.
+     *
+     * @param replicationFactor the keyspace replication factor
+     * @param replicaInfo       the replicas of one token range
+     * @return datacenter to witness replicas, empty when the range has none
+     * @throws IllegalStateException when the keyspace has witnesses but the Sidecar does not report them
+     */
+    @VisibleForTesting
+    static Map<String, List<String>> witnessesByDatacenter(ReplicationFactor replicationFactor,
+                                                           TokenRangeReplicasResponse.ReplicaInfo replicaInfo)
+    {
+        Map<String, List<String>> witnessesByDatacenter = replicaInfo.witnessesByDatacenter();
+        if (witnessesByDatacenter == null)
+        {
+            if (replicationFactor.hasTransientReplicas())
+            {
+                throw new IllegalStateException(String.format(
+                "Keyspace has witness replicas (%s) but the Sidecar did not report which replicas of range (%s, %s] "
+                + "are witnesses. A witness does not hold complete data, so reading without excluding it can "
+                + "silently return incomplete results. Use a Sidecar version that reports witnessesByDatacenter.",
+                replicationFactor.getReplication(), replicaInfo.start(), replicaInfo.end()));
+            }
+            return Collections.emptyMap();
+        }
+        return witnessesByDatacenter;
     }
 
     /**

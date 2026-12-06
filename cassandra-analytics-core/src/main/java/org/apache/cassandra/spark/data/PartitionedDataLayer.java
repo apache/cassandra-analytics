@@ -21,11 +21,13 @@ package org.apache.cassandra.spark.data;
 
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -51,6 +53,7 @@ import org.apache.cassandra.spark.data.partitioner.MultiDCReplicas;
 import org.apache.cassandra.spark.data.partitioner.MultipleReplicas;
 import org.apache.cassandra.spark.data.partitioner.NotEnoughReplicasException;
 import org.apache.cassandra.spark.data.partitioner.Partitioner;
+import org.apache.cassandra.spark.data.partitioner.Replica;
 import org.apache.cassandra.spark.data.partitioner.SingleReplica;
 import org.apache.cassandra.spark.data.partitioner.TokenPartitioner;
 import org.apache.cassandra.spark.sparksql.NoMatchFoundException;
@@ -259,7 +262,10 @@ public abstract class PartitionedDataLayer extends DataLayer
         ReplicationFactor replicationFactor = ring.replicationFactor();
         validateReplicationFactor(replicationFactor);
         Map<Range<BigInteger>, List<CassandraInstance>> instRanges;
-        Map<Range<BigInteger>, List<CassandraInstance>> subRanges = ring().getSubRanges(range).asMapOfRanges();
+        // Witness replicas do not hold complete data, so they are never candidates: not as primary, backup or
+        // incremental repair primary replicas, and they do not count towards the consistency level
+        Map<Range<BigInteger>, List<Replica>> replicaSubRanges = ring.getReplicaSubRanges(range).asMapOfRanges();
+        Map<Range<BigInteger>, List<CassandraInstance>> subRanges = fullReplicas(replicaSubRanges);
         if (partitionKeyFilters.isEmpty())
         {
             instRanges = subRanges;
@@ -280,7 +286,52 @@ public abstract class PartitionedDataLayer extends DataLayer
         LOGGER.info("Creating partitioned SSTablesSupplier for Spark partition partitionId={} rangeLower={} rangeUpper={} numReplicas={}",
                     partitionId, range.lowerEndpoint(), range.upperEndpoint(), replicas.size());
 
-        return constructSSTablesSupplier(partitionId, replicationFactor, instRanges, replicas, range);
+        try
+        {
+            return constructSSTablesSupplier(partitionId, replicationFactor, instRanges, replicas, range);
+        }
+        catch (NotEnoughReplicasException exception)
+        {
+            if (!ring.hasWitnesses())
+            {
+                throw exception;
+            }
+            Set<CassandraInstance> witnesses = excludedWitnesses(range, replicaSubRanges, instRanges.keySet());
+            throw new NotEnoughReplicasException(String.format(
+            "%s. Only full replicas count, witness replicas are excluded as they do not hold complete data: %s",
+            exception.getMessage(),
+            witnesses.stream().map(CassandraInstance::nodeName).sorted().collect(Collectors.toList())), exception);
+        }
+    }
+
+    /**
+     * @return each sub-range mapped to its full replicas, leaving out the witnesses
+     */
+    private static Map<Range<BigInteger>, List<CassandraInstance>> fullReplicas(Map<Range<BigInteger>, List<Replica>> replicaSubRanges)
+    {
+        Map<Range<BigInteger>, List<CassandraInstance>> result = new LinkedHashMap<>();
+        replicaSubRanges.forEach((subRange, replicas) -> result.put(subRange, replicas.stream()
+                                                                                      .filter(Replica::isFull)
+                                                                                      .map(Replica::instance)
+                                                                                      .collect(Collectors.toList())));
+        return result;
+    }
+
+    /**
+     * @return the witness replicas of {@code subRanges}, considering, for a datacenter-local consistency level, only
+     * the datacenter being read
+     */
+    private Set<CassandraInstance> excludedWitnesses(Range<BigInteger> range,
+                                                     Map<Range<BigInteger>, List<Replica>> replicaSubRanges,
+                                                     Set<Range<BigInteger>> subRanges)
+    {
+        Set<CassandraInstance> witnesses = new HashSet<>();
+        subRanges.forEach(subRange -> replicaSubRanges.getOrDefault(subRange, Collections.emptyList())
+                                                      .stream()
+                                                      .filter(Replica::isWitness)
+                                                      .forEach(replica -> witnesses.add(replica.instance())));
+        return rangesToReplicas(consistencyLevel, datacenter,
+                                Collections.singletonMap(range, new ArrayList<>(witnesses)));
     }
 
     @NotNull
@@ -312,6 +363,12 @@ public abstract class PartitionedDataLayer extends DataLayer
             return new MultiDCReplicas(perDCSSTablesSupplier);
         }
         int minReplicas = consistencyLevel.blockFor(replicationFactor, datacenter);
+        if (consistencyLevel == ConsistencyLevel.ALL)
+        {
+            // Witness replicas are never read, so ALL means every full replica. Identical to the total for a keyspace
+            // without witnesses.
+            minReplicas = replicationFactor.getFullReplicationFactor();
+        }
         return constructSSTablesSupplierSingleDC(partitionId, instRanges, replicas, range, minReplicas);
     }
 
