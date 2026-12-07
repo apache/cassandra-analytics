@@ -28,7 +28,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -64,6 +66,11 @@ import static org.apache.cassandra.spark.data.ReplicationFactor.ReplicationStrat
  * as the bulk reader for a keyspace with witness replicas, supply the ranges instead - see
  * {@link #CassandraRing(Partitioner, String, ReplicationFactor, Collection, Map)}.
  * <p>
+ * Cassandra-reported ranges may also identify witness replicas, which do not hold complete data for the range.
+ * {@link #getReplicaSubRanges(Range)} gives each sub-range's replicas together with whether each is a witness, which is
+ * what readers must select from. {@link #getSubRanges(Range)} gives the same replicas without that distinction, as
+ * placement.
+ * <p>
  * {@link #equals(Object)} and {@link #hashCode()} don't take {@link #replicas} and {@link #tokenRangeMap}
  * into consideration as they are just derived fields.
  */
@@ -84,7 +91,8 @@ public class CassandraRing implements Serializable
     /**
      * Incremented whenever the hand-rolled JDK serialization format below changes. Version 1 writes the
      * ReplicationFactor as an object rather than destructuring it. Version 2 added the optional
-     * Cassandra-reported token ranges after the instances: each instance followed by the ranges it replicates.
+     * Cassandra-reported token ranges after the instances: each range followed by its replicas, written as indexes
+     * into the instances with a witness flag.
      */
     private static final byte SERIALIZATION_FORMAT_VERSION = 2;
 
@@ -97,10 +105,19 @@ public class CassandraRing implements Serializable
      * replication factor. Deriving assumes racks are not in use; Cassandra supplying the ranges removes that assumption.
      */
     private boolean rangesReportedByCassandra;
+    /**
+     * The ranges and replicas reported by Cassandra, in token order, with ranges normalised to open-closed;
+     * {@code null} when the ranges were derived locally
+     */
+    private transient Map<Range<BigInteger>, List<Replica>> reportedReplicas;
 
+    // Each sub-range to its replicas, each marked as a full replica or a witness for that range
+    private transient RangeMap<BigInteger, List<Replica>> replicaMap;
+    // The instances of replicaMap, which most callers need, kept so they do not have to be extracted on every lookup
     private transient RangeMap<BigInteger, List<CassandraInstance>> replicas;
     // Each instance to the token ranges it replicates: derived in init(), unless reported by Cassandra
     private transient Multimap<CassandraInstance, Range<BigInteger>> tokenRangeMap;
+    private transient boolean hasWitnesses;
 
     /**
      * Add a replica with given range to replicaMap (RangeMap pointing to replicas).
@@ -113,18 +130,18 @@ public class CassandraRing implements Serializable
      *   * For each overlapping range, create new replica list by adding new replica to the existing list and add it
      *     back to replicaMap.
      */
-    private static void addReplica(CassandraInstance replica,
+    private static void addReplica(Replica replica,
                                    Range<BigInteger> range,
-                                   RangeMap<BigInteger, List<CassandraInstance>> replicaMap)
+                                   RangeMap<BigInteger, List<Replica>> replicaMap)
     {
         Preconditions.checkArgument(range.lowerEndpoint().compareTo(range.upperEndpoint()) <= 0,
                                     "Range calculations assume range is not wrapped");
 
-        RangeMap<BigInteger, List<CassandraInstance>> replicaRanges = replicaMap.subRangeMap(range);
-        RangeMap<BigInteger, List<CassandraInstance>> mappingsToAdd = TreeRangeMap.create();
+        RangeMap<BigInteger, List<Replica>> replicaRanges = replicaMap.subRangeMap(range);
+        RangeMap<BigInteger, List<Replica>> mappingsToAdd = TreeRangeMap.create();
 
         replicaRanges.asMapOfRanges().forEach((key, value) -> {
-            List<CassandraInstance> replicas = new ArrayList<>(value);
+            List<Replica> replicas = new ArrayList<>(value);
             replicas.add(replica);
             mappingsToAdd.put(key, replicas);
         });
@@ -146,39 +163,23 @@ public class CassandraRing implements Serializable
      * @param keyspace          the keyspace this ring describes
      * @param replicationFactor the keyspace replication factor
      * @param instances         all instances in the ring
-     * @param rangeReplicas     range to replicas mapping as reported by Cassandra, or {@code null} to derive it.
-     *                          Replicas must be present in {@code instances}.
+     * @param rangeReplicas     range to replicas mapping as reported by Cassandra, each replica marked as a full replica
+     *                          or a witness for the range, or {@code null} to derive the mapping, in which case every
+     *                          replica is full. Replicas must be present in {@code instances}, and appear at most once
+     *                          per range.
      */
     public CassandraRing(Partitioner partitioner,
                          String keyspace,
                          ReplicationFactor replicationFactor,
                          Collection<CassandraInstance> instances,
-                         Map<Range<BigInteger>, ? extends Collection<CassandraInstance>> rangeReplicas)
+                         Map<Range<BigInteger>, ? extends Collection<Replica>> rangeReplicas)
     {
         this.partitioner = partitioner;
         this.keyspace = keyspace;
         this.replicationFactor = replicationFactor;
         this.instances = sortedDistinct(instances);
         this.rangesReportedByCassandra = rangeReplicas != null;
-        this.tokenRangeMap = rangeReplicas == null ? null : reportedTokenRanges(rangeReplicas, this.instances);
-        this.init();
-    }
-
-    /**
-     * Used by deserialization, which already holds the instances in order and the instance to ranges mapping
-     */
-    private CassandraRing(Partitioner partitioner,
-                          String keyspace,
-                          ReplicationFactor replicationFactor,
-                          List<CassandraInstance> instances,
-                          Multimap<CassandraInstance, Range<BigInteger>> reportedTokenRanges)
-    {
-        this.partitioner = partitioner;
-        this.keyspace = keyspace;
-        this.replicationFactor = replicationFactor;
-        this.instances = sortedDistinct(instances);
-        this.rangesReportedByCassandra = true;
-        this.tokenRangeMap = reportedTokenRanges;
+        this.reportedReplicas = rangeReplicas == null ? null : reportedReplicas(rangeReplicas, this.instances);
         this.init();
     }
 
@@ -191,31 +192,38 @@ public class CassandraRing implements Serializable
     }
 
     /**
-     * Inverts the reported range to replicas mapping into the instance to ranges form held by
-     * {@link #tokenRangeMap}, adding ranges in token order so that a ring and its deserialized copy compare equal.
-     * Ranges are normalised to open-closed.
+     * Copies the reported mapping with ranges, and each range's replicas, in token order, so that the ring does not
+     * depend on the order they were supplied in and compares equal to its deserialized copy. Checks each replica is a
+     * ring instance and appears once per range. Ranges are normalised to open-closed.
      */
-    private static Multimap<CassandraInstance, Range<BigInteger>> reportedTokenRanges(
-    Map<Range<BigInteger>, ? extends Collection<CassandraInstance>> rangeReplicas,
+    private static Map<Range<BigInteger>, List<Replica>> reportedReplicas(
+    Map<Range<BigInteger>, ? extends Collection<Replica>> rangeReplicas,
     List<CassandraInstance> instances)
     {
         Set<CassandraInstance> ringInstances = new HashSet<>(instances);
-        Multimap<CassandraInstance, Range<BigInteger>> tokenRanges = ArrayListMultimap.create();
+        Map<Range<BigInteger>, List<Replica>> result = new LinkedHashMap<>();
         rangeReplicas.entrySet()
                      .stream()
                      .sorted(Comparator.comparing(entry -> entry.getKey().lowerEndpoint()))
                      .forEach(entry -> {
                          Range<BigInteger> range = entry.getKey();
-                         Range<BigInteger> openClosed = Range.openClosed(range.lowerEndpoint(), range.upperEndpoint());
-                         for (CassandraInstance replica : entry.getValue())
+                         Set<CassandraInstance> rangeInstances = new HashSet<>();
+                         for (Replica replica : entry.getValue())
                          {
-                             Preconditions.checkArgument(ringInstances.contains(replica),
+                             Preconditions.checkArgument(ringInstances.contains(replica.instance()),
                                                          "Replica %s for range %s is not present in the ring instances",
-                                                         replica, range);
-                             tokenRanges.put(replica, openClosed);
+                                                         replica.instance(), range);
+                             Preconditions.checkArgument(rangeInstances.add(replica.instance()),
+                                                         "Replica %s appears more than once for range %s",
+                                                         replica.instance(), range);
                          }
+                         List<Replica> sorted = entry.getValue()
+                                                     .stream()
+                                                     .sorted(Comparator.comparing(replica -> new BigInteger(replica.instance().token())))
+                                                     .collect(Collectors.toList());
+                         result.put(Range.openClosed(range.lowerEndpoint(), range.upperEndpoint()), sorted);
                      });
-        return tokenRanges;
+        return result;
     }
 
     /**
@@ -226,15 +234,34 @@ public class CassandraRing implements Serializable
         return rangesReportedByCassandra;
     }
 
+    /**
+     * @return {@code true} if any range of this ring has a witness replica
+     */
+    public boolean hasWitnesses()
+    {
+        return hasWitnesses;
+    }
+
     private void init()
     {
-        // Setup token range map
-        replicas = TreeRangeMap.create();
-
-        if (!rangesReportedByCassandra)
+        // Calculate instance to token ranges mapping
+        tokenRangeMap = ArrayListMultimap.create();
+        Map<Range<BigInteger>, Set<CassandraInstance>> witnessesByRange = new HashMap<>();
+        if (rangesReportedByCassandra)
         {
-            // Calculate instance to token ranges mapping
-            tokenRangeMap = ArrayListMultimap.create();
+            reportedReplicas.forEach((range, rangeReplicas) -> {
+                for (Replica replica : rangeReplicas)
+                {
+                    tokenRangeMap.put(replica.instance(), range);
+                    if (replica.isWitness())
+                    {
+                        witnessesByRange.computeIfAbsent(range, key -> new HashSet<>()).add(replica.instance());
+                    }
+                }
+            });
+        }
+        else
+        {
             switch (replicationFactor.getReplicationStrategy())
             {
                 case SimpleStrategy:
@@ -262,14 +289,28 @@ public class CassandraRing implements Serializable
                     throw new UnsupportedOperationException("Unsupported replication strategy");
             }
         }
+        hasWitnesses = !witnessesByRange.isEmpty();
 
         // Calculate token range to replica mapping. Replicas are added in instance (token) order rather than the
         // multimap's hash order, so each range lists its replicas in the same order however the ring was built.
-        replicas.put(Range.openClosed(partitioner.minToken(), partitioner.maxToken()), Collections.emptyList());
+        replicaMap = TreeRangeMap.create();
+        replicaMap.put(Range.openClosed(partitioner.minToken(), partitioner.maxToken()), Collections.emptyList());
         for (CassandraInstance instance : instances)
         {
-            tokenRangeMap.get(instance).forEach(range -> addReplica(instance, range, replicas));
+            for (Range<BigInteger> range : tokenRangeMap.get(instance))
+            {
+                boolean witness = witnessesByRange.getOrDefault(range, Collections.emptySet()).contains(instance);
+                addReplica(witness ? Replica.witness(instance) : Replica.full(instance), range, replicaMap);
+            }
         }
+
+        replicas = TreeRangeMap.create();
+        replicaMap.asMapOfRanges().forEach((range, rangeReplicas) -> replicas.put(range, instancesOf(rangeReplicas)));
+    }
+
+    private static List<CassandraInstance> instancesOf(List<Replica> replicas)
+    {
+        return replicas.stream().map(Replica::instance).collect(Collectors.toList());
     }
 
     public Partitioner partitioner()
@@ -302,9 +343,27 @@ public class CassandraRing implements Serializable
         return replicationFactor;
     }
 
+    /**
+     * @param tokenRange the token range to look up
+     * @return sub-ranges of {@code tokenRange} mapped to all their replicas, witnesses included. Use
+     * {@link #getReplicaSubRanges(Range)} to tell the witnesses apart.
+     */
     public RangeMap<BigInteger, List<CassandraInstance>> getSubRanges(Range<BigInteger> tokenRange)
     {
         return replicas.subRangeMap(tokenRange);
+    }
+
+    /**
+     * Like {@link #getSubRanges(Range)}, but with each replica marked as a full replica or a witness. Witnesses do not
+     * hold complete data for the range and so must not be read from. Every replica is full when the ring has no
+     * witnesses.
+     *
+     * @param tokenRange the token range to look up
+     * @return sub-ranges of {@code tokenRange} mapped to their replicas
+     */
+    public RangeMap<BigInteger, List<Replica>> getReplicaSubRanges(Range<BigInteger> tokenRange)
+    {
+        return replicaMap.subRangeMap(tokenRange);
     }
 
     public Multimap<CassandraInstance, Range<BigInteger>> tokenRanges()
@@ -361,6 +420,7 @@ public class CassandraRing implements Serializable
                && Objects.equals(this.replicationFactor, that.replicationFactor)
                && Objects.equals(this.instances, that.instances)
                && this.rangesReportedByCassandra == that.rangesReportedByCassandra
+               && Objects.equals(this.reportedReplicas, that.reportedReplicas)
                && Objects.equals(this.replicas, that.replicas)
                && Objects.equals(this.tokenRangeMap, that.tokenRangeMap);
     }
@@ -368,7 +428,20 @@ public class CassandraRing implements Serializable
     @Override
     public int hashCode()
     {
-        return Objects.hash(partitioner, keyspace, replicationFactor, instances, rangesReportedByCassandra, replicas, tokenRangeMap);
+        return Objects.hash(partitioner, keyspace, replicationFactor, instances, rangesReportedByCassandra, reportedReplicas, replicas, tokenRangeMap);
+    }
+
+    /**
+     * Each instance's position in {@code instances}, which is how reported replicas are serialized
+     */
+    private static Map<CassandraInstance, Integer> instanceIndexes(List<CassandraInstance> instances)
+    {
+        Map<CassandraInstance, Integer> indexes = new HashMap<>(instances.size());
+        for (int index = 0; index < instances.size(); index++)
+        {
+            indexes.put(instances.get(index), index);
+        }
+        return indexes;
     }
 
     private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException
@@ -397,16 +470,22 @@ public class CassandraRing implements Serializable
         this.rangesReportedByCassandra = in.readBoolean();
         if (rangesReportedByCassandra)
         {
-            // Written as each instance followed by the ranges it replicates
-            this.tokenRangeMap = ArrayListMultimap.create();
-            for (CassandraInstance instance : this.instances)
+            // Written as each range followed by its replicas, as instance indexes with a witness flag
+            Map<Range<BigInteger>, List<Replica>> rangeReplicas = new LinkedHashMap<>();
+            int numRanges = in.readInt();
+            for (int range = 0; range < numRanges; range++)
             {
-                int numRanges = in.readInt();
-                for (int range = 0; range < numRanges; range++)
+                Range<BigInteger> tokenRange = Range.openClosed(new BigInteger(in.readUTF()), new BigInteger(in.readUTF()));
+                int numReplicas = in.readShort();
+                List<Replica> replicas = new ArrayList<>(numReplicas);
+                for (int replica = 0; replica < numReplicas; replica++)
                 {
-                    tokenRangeMap.put(instance, Range.openClosed(new BigInteger(in.readUTF()), new BigInteger(in.readUTF())));
+                    CassandraInstance instance = this.instances.get(in.readShort());
+                    replicas.add(in.readBoolean() ? Replica.witness(instance) : Replica.full(instance));
                 }
+                rangeReplicas.put(tokenRange, replicas);
             }
+            this.reportedReplicas = rangeReplicas;
         }
         this.init();
     }
@@ -431,14 +510,17 @@ public class CassandraRing implements Serializable
         out.writeBoolean(this.rangesReportedByCassandra);
         if (this.rangesReportedByCassandra)
         {
-            for (CassandraInstance instance : this.instances)
+            Map<CassandraInstance, Integer> indexes = instanceIndexes(this.instances);
+            out.writeInt(this.reportedReplicas.size());
+            for (Map.Entry<Range<BigInteger>, List<Replica>> entry : this.reportedReplicas.entrySet())
             {
-                Collection<Range<BigInteger>> ranges = this.tokenRangeMap.get(instance);
-                out.writeInt(ranges.size());
-                for (Range<BigInteger> range : ranges)
+                out.writeUTF(entry.getKey().lowerEndpoint().toString());
+                out.writeUTF(entry.getKey().upperEndpoint().toString());
+                out.writeShort(entry.getValue().size());
+                for (Replica replica : entry.getValue())
                 {
-                    out.writeUTF(range.lowerEndpoint().toString());
-                    out.writeUTF(range.upperEndpoint().toString());
+                    out.writeShort(indexes.get(replica.instance()));
+                    out.writeBoolean(replica.isWitness());
                 }
             }
         }
@@ -456,15 +538,18 @@ public class CassandraRing implements Serializable
             out.writeBoolean(ring.rangesReportedByCassandra);
             if (ring.rangesReportedByCassandra)
             {
-                // Each instance followed by the ranges it replicates
-                for (CassandraInstance instance : ring.instances)
+                // Each range followed by its replicas, as instance indexes with a witness flag
+                Map<CassandraInstance, Integer> indexes = instanceIndexes(ring.instances);
+                out.writeInt(ring.reportedReplicas.size());
+                for (Map.Entry<Range<BigInteger>, List<Replica>> entry : ring.reportedReplicas.entrySet())
                 {
-                    Collection<Range<BigInteger>> ranges = ring.tokenRangeMap.get(instance);
-                    out.writeInt(ranges.size());
-                    for (Range<BigInteger> range : ranges)
+                    out.writeString(entry.getKey().lowerEndpoint().toString());
+                    out.writeString(entry.getKey().upperEndpoint().toString());
+                    out.writeInt(entry.getValue().size());
+                    for (Replica replica : entry.getValue())
                     {
-                        out.writeString(range.lowerEndpoint().toString());
-                        out.writeString(range.upperEndpoint().toString());
+                        out.writeInt(indexes.get(replica.instance()));
+                        out.writeBoolean(replica.isWitness());
                     }
                 }
             }
@@ -485,17 +570,22 @@ public class CassandraRing implements Serializable
                 return new CassandraRing(partitioner, keyspace, replicationFactor, instances);
             }
 
-            // Instances were written in order, each followed by the ranges it replicates
-            Multimap<CassandraInstance, Range<BigInteger>> tokenRanges = ArrayListMultimap.create();
-            for (CassandraInstance instance : instances)
+            // Ranges were written in order, each followed by its replicas as instance indexes with a witness flag
+            Map<Range<BigInteger>, List<Replica>> rangeReplicas = new LinkedHashMap<>();
+            int numRanges = in.readInt();
+            for (int range = 0; range < numRanges; range++)
             {
-                int numRanges = in.readInt();
-                for (int range = 0; range < numRanges; range++)
+                Range<BigInteger> tokenRange = Range.openClosed(new BigInteger(in.readString()), new BigInteger(in.readString()));
+                int numReplicas = in.readInt();
+                List<Replica> replicas = new ArrayList<>(numReplicas);
+                for (int replica = 0; replica < numReplicas; replica++)
                 {
-                    tokenRanges.put(instance, Range.openClosed(new BigInteger(in.readString()), new BigInteger(in.readString())));
+                    CassandraInstance instance = instances.get(in.readInt());
+                    replicas.add(in.readBoolean() ? Replica.witness(instance) : Replica.full(instance));
                 }
+                rangeReplicas.put(tokenRange, replicas);
             }
-            return new CassandraRing(partitioner, keyspace, replicationFactor, instances, tokenRanges);
+            return new CassandraRing(partitioner, keyspace, replicationFactor, instances, rangeReplicas);
         }
     }
 }
