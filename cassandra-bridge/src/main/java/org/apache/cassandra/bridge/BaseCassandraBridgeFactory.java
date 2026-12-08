@@ -147,14 +147,12 @@ public class BaseCassandraBridgeFactory
 
     public static File copyClassResourceToFile(String resource)
     {
-        URL locator = BaseCassandraBridgeFactory.class.getResource(resource);
-        if (locator == null)
+        try (InputStream contents = BaseCassandraBridgeFactory.class.getResourceAsStream(resource))
         {
-            throw new NullPointerException("Could not find resource: " + resource);
-        }
-        LOGGER.info("Extracting bridge jar resource={} from={}", resource, locator);
-        try (InputStream contents = locator.openStream())
-        {
+            if (contents == null)
+            {
+                throw new NullPointerException("Could not find resource: " + resource);
+            }
             Path jarPath = Files.createTempFile(null, ".jar");
             jarPath.toFile().deleteOnExit();
             Files.copy(contents, jarPath, StandardCopyOption.REPLACE_EXISTING);

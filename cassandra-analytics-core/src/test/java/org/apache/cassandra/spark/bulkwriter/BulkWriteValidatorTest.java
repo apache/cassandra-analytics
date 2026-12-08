@@ -20,6 +20,7 @@
 package org.apache.cassandra.spark.bulkwriter;
 
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -28,9 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Multimap;
 import com.google.common.collect.Range;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
@@ -106,7 +105,7 @@ class BulkWriteValidatorTest
         TokenRangeMapping<RingInstance> topology = TokenRangeMappingUtils.buildTokenRangeMapping(0, rfByDc, 6);
         ReplicaAwareFailureHandler<RingInstance> failureHandler = failureHandlerWithFailures(topology, "DC1-i1", "DC1-i2");
 
-        BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, failureHandler, LOGGER, "test", jobInfo());
+        BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, anyRange(topology), failureHandler, LOGGER, "test", jobInfo());
     }
 
     @Test
@@ -117,7 +116,7 @@ class BulkWriteValidatorTest
         ReplicaAwareFailureHandler<RingInstance> failureHandler =
         failureHandlerWithFailures(topology, "DC1-i1", "DC1-i2", "DC1-i3");
 
-        assertThatThrownBy(() -> BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, failureHandler, LOGGER,
+        assertThatThrownBy(() -> BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, anyRange(topology), failureHandler, LOGGER,
                                                                                        "test", jobInfo()))
         .isExactlyInstanceOf(CoordinatorNotAvailableException.class)
         .hasMessageContaining("No available coordinator candidate");
@@ -130,7 +129,7 @@ class BulkWriteValidatorTest
         TokenRangeMapping<RingInstance> topology =
         TokenRangeMappingUtils.buildTokenRangeMappingWithPendingInstances(0, rfByDc, 3, "DC1-i1", "DC1-i2", "DC1-i3");
 
-        assertThatThrownBy(() -> BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, noFailures(), LOGGER,
+        assertThatThrownBy(() -> BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, anyRange(topology), noFailures(), LOGGER,
                                                                                        "test", jobInfo()))
         .isExactlyInstanceOf(CoordinatorNotAvailableException.class)
         .hasMessageContaining("No available coordinator candidate");
@@ -144,24 +143,35 @@ class BulkWriteValidatorTest
         ReplicaAwareFailureHandler<RingInstance> failureHandler =
         failureHandlerWithFailures(topology, "DC2-i1", "DC2-i2", "DC2-i3");
 
-        BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, failureHandler, LOGGER, "test", jobInfo());
+        BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, anyRange(topology), failureHandler, LOGGER, "test", jobInfo());
     }
 
     @Test
-    void testCoordinatorAvailabilityWithNoReplicaForRange()
+    void testCoordinatorAvailabilityOnlyValidatesTaskTokenRange()
     {
-        ImmutableMap<String, Integer> rfByDc = ImmutableMap.of("DC1", 3);
-        List<RingInstance> instances = TokenRangeMappingUtils.getInstances(0, rfByDc, 3).subList(0, 1);
-        Multimap<RingInstance, Range<BigInteger>> partialRing = ArrayListMultimap.create();
-        partialRing.put(instances.get(0), Range.openClosed(BigInteger.ZERO, BigInteger.valueOf(100L)));
-        TokenRangeMapping<RingInstance> topology = new TokenRangeMapping<>(Partitioner.Murmur3Partitioner,
-                                                                           partialRing,
-                                                                           new HashSet<>(instances));
+        TokenRangeMapping<RingInstance> topology = TokenRangeMappingUtils.buildTokenRangeMapping(0, ImmutableMap.of("DC1", 3), 6);
+        List<Map.Entry<Range<BigInteger>, List<RingInstance>>> ranges = new ArrayList<>(topology.getRangeMap().asMapOfRanges().entrySet());
+        Range<BigInteger> withoutCoordinator = ranges.get(0).getKey();
+        Range<BigInteger> withCoordinator = ranges.get(1).getKey();
+        String[] failedNodes = ranges.get(0).getValue().stream().map(RingInstance::nodeName).toArray(String[]::new);
+        ReplicaAwareFailureHandler<RingInstance> failures = failureHandlerWithFailures(topology, failedNodes);
+        Range<BigInteger> outsideRing = Range.openClosed(BigInteger.valueOf(2).pow(63), BigInteger.valueOf(2).pow(63).add(BigInteger.TEN));
 
-        assertThatThrownBy(() -> BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, noFailures(), LOGGER,
-                                                                                       "test", jobInfo()))
+        BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, withCoordinator, failures, LOGGER, "test", jobInfo());
+
+        assertThatThrownBy(() -> BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, withoutCoordinator, failures,
+                                                                                       LOGGER, "test", jobInfo()))
+        .isExactlyInstanceOf(CoordinatorNotAvailableException.class)
+        .hasMessageContaining("No available coordinator candidate");
+        assertThatThrownBy(() -> BulkWriteValidator.validateCoordinatorAvailableOrFail(topology, outsideRing, failures,
+                                                                                       LOGGER, "test", jobInfo()))
         .isExactlyInstanceOf(CoordinatorNotAvailableException.class)
         .hasMessageContaining("the token ring is incomplete");
+    }
+
+    private static Range<BigInteger> anyRange(TokenRangeMapping<RingInstance> topology)
+    {
+        return topology.getRangeMap().asMapOfRanges().keySet().iterator().next();
     }
 
     private static JobInfo jobInfo()

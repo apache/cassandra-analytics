@@ -84,38 +84,6 @@ public class BulkWriteValidator
     }
 
     /**
-     * Validates that the upload and commit to coordinator succeeded, Cassandra's coordinated transfer takes care of
-     * consistency level validation internally once the coordinator accepts the import.
-     * <p>
-     * Note validation is scoped to a single coordinator and range, unlike {@code validateClOrFail} does not validate
-     * for entire ring.
-     */
-    public static void validateCoordinatorWriteSucceeded(Range<BigInteger> tokenRange,
-                                                         List<StreamError> streamErrors,
-                                                         List<CommitResult> commitResults,
-                                                         Logger logger,
-                                                         String phase,
-                                                         JobInfo job)
-    {
-        List<String> failureMessages = new ArrayList<>();
-        streamErrors.forEach(error -> failureMessages.add(
-        String.format("upload to %s failed: %s", error.instance.nodeName(), error.errMsg)));
-        commitResults.forEach(commitResult -> commitResult.failures.forEach((uuid, err) -> failureMessages.add(
-        String.format("commit on %s failed: %s", commitResult.instance.nodeName(), err.errMsg))));
-
-        if (failureMessages.isEmpty())
-        {
-            logger.info("Succeeded {} for tracked keyspace range {} for job {}", phase, tokenRange, job.getId());
-            return;
-        }
-
-        String message = String.format("Failed to write tracked keyspace range %s for job %s in phase %s. %s",
-                                       tokenRange, job.getId(), phase, failureMessages);
-        logger.error(message);
-        throw new ImportFailedException(message);
-    }
-
-    /**
      * Selects the replicas of a token range that are eligible to coordinate a bulk transfer for a tracked keyspace.
      * Pending (joining/leaving/moving) instances are excluded. Bulk writes for untracked keyspaces write to them,
      * but for tracked keyspaces a pending coordinator may not own the range yet.
@@ -198,13 +166,15 @@ public class BulkWriteValidator
      * per range to satisfy requested CL. For tracked keyspaces checks one healthy node is available per range to act
      * as coordinator for bulk transfer.
      */
-    public void validateEnvironmentOrFail(TokenRangeMapping<RingInstance> tokenRangeMapping, boolean isTrackedKeyspace)
+    public void validateEnvironmentOrFail(TokenRangeMapping<RingInstance> tokenRangeMapping,
+                                          Range<BigInteger> taskTokenRange,
+                                          boolean isTrackedKeyspace)
     {
         updateInstanceAvailability();
 
         if (isTrackedKeyspace)
         {
-            validateCoordinatorAvailableOrFail(tokenRangeMapping, failureHandler, LOGGER, phase, job);
+            validateCoordinatorAvailableOrFail(tokenRangeMapping, taskTokenRange, failureHandler, LOGGER, phase, job);
         }
         else
         {
@@ -229,11 +199,15 @@ public class BulkWriteValidator
     }
 
     /**
-     * Validates that for every token range at least one instance is available to act as the coordinator for bulk transfer
+     * Validates that for every token range within {@code taskTokenRange} at least one instance is available to act as
+     * the coordinator for bulk transfer. Ranges outside of {@code taskTokenRange} are not processed by the caller and
+     * are not validated.
      *
-     * @throws CoordinatorNotAvailableException if any token range has no available replica to coordinate the transfer
+     * @throws CoordinatorNotAvailableException if any token range within {@code taskTokenRange} has no available replica
+     *                                          to coordinate the transfer
      */
     public static void validateCoordinatorAvailableOrFail(TokenRangeMapping<RingInstance> tokenRangeMapping,
+                                                          Range<BigInteger> taskTokenRange,
                                                           ReplicaAwareFailureHandler<RingInstance> failureHandler,
                                                           Logger logger,
                                                           String phase,
@@ -242,7 +216,12 @@ public class BulkWriteValidator
         Set<RingInstance> failedInstances = failureHandler.getFailedInstances();
         List<Range<BigInteger>> rangesWithoutReplicas = new ArrayList<>();
         List<Range<BigInteger>> rangesWithoutCoordinator = new ArrayList<>();
-        tokenRangeMapping.getRangeMap().asMapOfRanges().forEach((range, replicas) -> {
+        Map<Range<BigInteger>, List<RingInstance>> subRanges = tokenRangeMapping.getSubRanges(taskTokenRange).asMapOfRanges();
+        if (subRanges.isEmpty())
+        {
+            rangesWithoutReplicas.add(taskTokenRange);
+        }
+        subRanges.forEach((range, replicas) -> {
             if (replicas.isEmpty())
             {
                 rangesWithoutReplicas.add(range);
@@ -255,8 +234,8 @@ public class BulkWriteValidator
 
         if (rangesWithoutReplicas.isEmpty() && rangesWithoutCoordinator.isEmpty())
         {
-            logger.info("Succeeded {} for tracked keyspace; every token range has an available coordinator candidate",
-                        phase);
+            logger.info("Succeeded {} for tracked keyspace; token range {} has an available coordinator candidate",
+                        phase, taskTokenRange);
             return;
         }
 

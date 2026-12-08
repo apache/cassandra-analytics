@@ -22,9 +22,9 @@ package org.apache.cassandra.spark.bulkwriter;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Preconditions;
@@ -33,6 +33,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.spark.bulkwriter.token.ReplicaAwareFailureHandler;
+import org.apache.cassandra.spark.exception.ImportFailedException;
 
 /**
  * Stream session for bulk writes to keyspaces with mutation tracking enabled.
@@ -102,6 +103,38 @@ public class TrackedDirectStreamSession extends DirectStreamSession
     @Override
     protected void validateStreamResult(DirectStreamResult streamResult, List<CommitResult> commitResults)
     {
-        BulkWriteValidator.validateCoordinatorWriteSucceeded(tokenRange, errors, commitResults, LOGGER, WRITE_PHASE, writerContext.job());
+        validateCoordinatorWriteSucceeded(tokenRange, errors, commitResults, LOGGER, WRITE_PHASE, writerContext.job());
+    }
+
+    /**
+     * Validates that the upload and commit to coordinator succeeded, Cassandra's coordinated transfer takes care of
+     * consistency level validation internally once the coordinator accepts the import.
+     * <p>
+     * Note validation is scoped to a single coordinator and range, unlike {@code validateClOrFail} does not validate
+     * for entire ring.
+     */
+    private void validateCoordinatorWriteSucceeded(Range<BigInteger> tokenRange,
+                                                   List<StreamError> streamErrors,
+                                                   List<CommitResult> commitResults,
+                                                   Logger logger,
+                                                   String phase,
+                                                   JobInfo job)
+    {
+        List<String> failureMessages = new ArrayList<>();
+        streamErrors.forEach(error -> failureMessages.add(
+        String.format("upload to %s failed: %s", error.instance.nodeName(), error.errMsg)));
+        commitResults.forEach(commitResult -> commitResult.failures.forEach((uuid, err) -> failureMessages.add(
+        String.format("commit on %s failed: %s", commitResult.instance.nodeName(), err.errMsg))));
+
+        if (failureMessages.isEmpty())
+        {
+            logger.info("Succeeded {} for tracked keyspace range {} for job {}", phase, tokenRange, job.getId());
+            return;
+        }
+
+        String message = String.format("Failed to write tracked keyspace range %s for job %s in phase %s. %s",
+                                       tokenRange, job.getId(), phase, failureMessages);
+        logger.error(message);
+        throw new ImportFailedException(message);
     }
 }

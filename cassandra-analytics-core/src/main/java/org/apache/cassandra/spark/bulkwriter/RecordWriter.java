@@ -151,7 +151,7 @@ public class RecordWriter
                     initialTokenRangeMapping.pendingInstances().size());
 
         writeValidator.setPhase("Environment Validation");
-        writeValidator.validateEnvironmentOrFail(initialTokenRangeMapping, isTrackedKeyspace);
+        writeValidator.validateEnvironmentOrFail(initialTokenRangeMapping, taskTokenRange, isTrackedKeyspace);
         writeValidator.setPhase("UploadAndCommit");
         writerContext.cluster().validateTimeSkew(taskTokenRange);
 
