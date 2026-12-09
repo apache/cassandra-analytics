@@ -22,7 +22,6 @@ package org.apache.cassandra.bridge;
 import java.util.Objects;
 import java.util.UUID;
 
-import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 /**
