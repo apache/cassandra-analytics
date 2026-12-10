@@ -21,9 +21,11 @@ package org.apache.cassandra.spark.bulkwriter;
 
 import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
+import java.util.Set;
 
 import org.apache.cassandra.spark.utils.DigestAlgorithm;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class NonValidatingTestSortedSSTableWriter extends SortedSSTableWriter
 {
@@ -34,6 +36,14 @@ public class NonValidatingTestSortedSSTableWriter extends SortedSSTableWriter
 
     @Override
     public void validateSSTables(@NotNull BulkWriterContext writerContext)
+    {
+        // Skip validation for these tests
+    }
+
+    @Override
+    public void validateSSTables(@NotNull BulkWriterContext writerContext,
+                                 @NotNull Path outputDirectory,
+                                 @Nullable Set<Path> dataFilePaths)
     {
         // Skip validation for these tests
     }

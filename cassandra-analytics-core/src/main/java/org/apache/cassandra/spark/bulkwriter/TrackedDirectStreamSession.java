@@ -85,7 +85,7 @@ public class TrackedDirectStreamSession extends DirectStreamSession
         RingInstance coordinator = pickCoordinator(candidates);
         LOGGER.info("[{}]: Selected {} as coordinator for tracked range {} out of {} candidates",
                     sessionID, coordinator.nodeName(), tokenRange, candidates.size());
-        return List.of(coordinator);
+        return new ArrayList<>(List.of(coordinator));
     }
 
     /**

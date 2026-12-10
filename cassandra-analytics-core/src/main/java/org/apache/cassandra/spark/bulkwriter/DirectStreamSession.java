@@ -118,7 +118,7 @@ public class DirectStreamSession extends StreamSession<TransportContext.DirectDa
             catch (IOException e)
             {
                 LOGGER.error("[{}]: Unexpected exception while streaming SSTables {}",
-                             sessionID, sstableWriter.getOutDir());
+                             sessionID, sstableWriter.getOutDir(), e);
                 setLastStreamFailure(e);
                 cleanAllReplicas();
             }

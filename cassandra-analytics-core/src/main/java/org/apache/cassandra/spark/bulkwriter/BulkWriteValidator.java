@@ -35,7 +35,6 @@ import org.apache.cassandra.spark.bulkwriter.token.ReplicaAwareFailureHandler;
 import org.apache.cassandra.spark.bulkwriter.token.TokenRangeMapping;
 import org.apache.cassandra.spark.exception.ConsistencyNotSatisfiedException;
 import org.apache.cassandra.spark.exception.CoordinatorNotAvailableException;
-import org.apache.cassandra.spark.exception.ImportFailedException;
 
 /**
  * A validator for bulk write result against the target cluster(s).
