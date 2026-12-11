@@ -20,9 +20,12 @@
 package org.apache.cassandra.spark.bulkwriter;
 
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.Range;
 import org.slf4j.Logger;
@@ -31,6 +34,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.spark.bulkwriter.token.ReplicaAwareFailureHandler;
 import org.apache.cassandra.spark.bulkwriter.token.TokenRangeMapping;
 import org.apache.cassandra.spark.exception.ConsistencyNotSatisfiedException;
+import org.apache.cassandra.spark.exception.CoordinatorNotAvailableException;
 
 /**
  * A validator for bulk write result against the target cluster(s).
@@ -76,6 +80,22 @@ public class BulkWriteValidator
             logger.error(message);
             throw new ConsistencyNotSatisfiedException(message);
         }
+    }
+
+    /**
+     * Selects the replicas of a token range that are eligible to coordinate a bulk transfer for a tracked keyspace.
+     * Pending (joining/leaving/moving) instances are excluded. Bulk writes for untracked keyspaces write to them,
+     * but for tracked keyspaces a pending coordinator may not own the range yet.
+     *
+     * @return the eligible coordinators, in no particular order
+     */
+    public static List<RingInstance> coordinatorCandidates(Collection<RingInstance> replicas,
+                                                           Set<RingInstance> failedInstances)
+    {
+        return replicas.stream()
+                       .distinct()
+                       .filter(instance -> !instance.nodeState().isPending && !failedInstances.contains(instance))
+                       .collect(Collectors.toList());
     }
 
     public String getPhase()
@@ -140,6 +160,27 @@ public class BulkWriteValidator
         failureHandler.addFailure(failedRange, instance, reason);
     }
 
+    /**
+     * Performs environment validation before bulk write. For untracked keyspaces, checks enough replicas are available
+     * per range to satisfy requested CL. For tracked keyspaces checks one healthy node is available per range to act
+     * as coordinator for bulk transfer.
+     */
+    public void validateEnvironmentOrFail(TokenRangeMapping<RingInstance> tokenRangeMapping,
+                                          Range<BigInteger> taskTokenRange,
+                                          boolean isTrackedKeyspace)
+    {
+        updateInstanceAvailability();
+
+        if (isTrackedKeyspace)
+        {
+            validateCoordinatorAvailableOrFail(tokenRangeMapping, taskTokenRange, failureHandler, LOGGER, phase, job);
+        }
+        else
+        {
+            validateClOrFail(tokenRangeMapping, failureHandler, LOGGER, phase, job, cluster);
+        }
+    }
+
     public void validateClOrFail(TokenRangeMapping<RingInstance> tokenRangeMapping)
     {
         validateClOrFail(tokenRangeMapping, true);
@@ -154,6 +195,65 @@ public class BulkWriteValidator
         }
         // Fails if the failures violate consistency requirements
         validateClOrFail(tokenRangeMapping, failureHandler, LOGGER, phase, job, cluster);
+    }
+
+    /**
+     * Validates that for every token range within {@code taskTokenRange} at least one instance is available to act as
+     * the coordinator for bulk transfer. Ranges outside of {@code taskTokenRange} are not processed by the caller and
+     * are not validated.
+     *
+     * @throws CoordinatorNotAvailableException if any token range within {@code taskTokenRange} has no available replica
+     *                                          to coordinate the transfer
+     */
+    public static void validateCoordinatorAvailableOrFail(TokenRangeMapping<RingInstance> tokenRangeMapping,
+                                                          Range<BigInteger> taskTokenRange,
+                                                          ReplicaAwareFailureHandler<RingInstance> failureHandler,
+                                                          Logger logger,
+                                                          String phase,
+                                                          JobInfo job)
+    {
+        Set<RingInstance> failedInstances = failureHandler.getFailedInstances();
+        List<Range<BigInteger>> rangesWithoutReplicas = new ArrayList<>();
+        List<Range<BigInteger>> rangesWithoutCoordinator = new ArrayList<>();
+        Map<Range<BigInteger>, List<RingInstance>> subRanges = tokenRangeMapping.getSubRanges(taskTokenRange).asMapOfRanges();
+        if (subRanges.isEmpty())
+        {
+            rangesWithoutReplicas.add(taskTokenRange);
+        }
+        subRanges.forEach((range, replicas) -> {
+            if (replicas.isEmpty())
+            {
+                rangesWithoutReplicas.add(range);
+            }
+            else if (coordinatorCandidates(replicas, failedInstances).isEmpty())
+            {
+                rangesWithoutCoordinator.add(range);
+            }
+        });
+
+        if (rangesWithoutReplicas.isEmpty() && rangesWithoutCoordinator.isEmpty())
+        {
+            logger.info("Succeeded {} for tracked keyspace; token range {} has an available coordinator candidate",
+                        phase, taskTokenRange);
+            return;
+        }
+
+        StringBuilder message = new StringBuilder(
+        String.format("Failed to write %s ranges for job %s in phase %s. ",
+                      rangesWithoutReplicas.size() + rangesWithoutCoordinator.size(), job.getId(), phase));
+        if (!rangesWithoutReplicas.isEmpty())
+        {
+            message.append(String.format("No replica is assigned to tracked ranges %s; the token ring is incomplete. ",
+                                         rangesWithoutReplicas));
+        }
+        if (!rangesWithoutCoordinator.isEmpty())
+        {
+            message.append(String.format("No available coordinator candidate for tracked ranges %s; every replica of "
+                                         + "these ranges is either unavailable or pending. ",
+                                         rangesWithoutCoordinator));
+        }
+        logger.error(message.toString());
+        throw new CoordinatorNotAvailableException(message.toString());
     }
 
     private void updateInstanceAvailability()

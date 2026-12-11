@@ -20,25 +20,39 @@
 package org.apache.cassandra.spark.bulkwriter;
 
 import java.math.BigInteger;
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Range;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.bridge.SSTableDescriptor;
 import org.apache.cassandra.spark.bulkwriter.token.ReplicaAwareFailureHandler;
+import org.apache.cassandra.spark.exception.ImportFailedException;
 
 /**
  * Stream session for bulk writes to keyspaces with mutation tracking enabled.
  *
  * <p>
- * Tracked stream session uploads and triggers import on the <em>coordinator node only</em>. Cassandra's coordinated
- * transfer then propagates the data to all other replicas, avoiding the duplicate-row updates that would occur if each
- * replica independently streamed the data to its peers.
+ * For tracked keyspaces Cassandra's coordinates SSTable transfer between nodes for bulk import. Import can be triggered
+ * on any one of the replica's of a token range and that replica acts as a coordinator.
+ * {@link TrackedDirectStreamSession} spreads the coordinator pick across the eligible candidates of a
+ * range so that outgoing connections are distributed across the nodes in Cassandra.
  * <p>
+ * Write validation now moves to Cassandra in place of analytics checking consistency level. Resiliency to coordinator
+ * failure mid-session is not handled here; it is handled at Spark's task-level retry, which shuffles and picks a new
+ * coordinator for the range (see {@link #pickCoordinator}).
  */
-public class TrackedDirectStreamSession extends StreamSession<TransportContext.DirectDataBulkWriterContext>
+public class TrackedDirectStreamSession extends DirectStreamSession
 {
+    private static final Logger LOGGER = LoggerFactory.getLogger(TrackedDirectStreamSession.class);
+    private static final String WRITE_PHASE = "TrackedUploadAndCommit";
+
     public TrackedDirectStreamSession(BulkWriterContext writerContext,
                                       SortedSSTableWriter sstableWriter,
                                       TransportContext.DirectDataBulkWriterContext transportContext,
@@ -50,21 +64,77 @@ public class TrackedDirectStreamSession extends StreamSession<TransportContext.D
         super(writerContext, sstableWriter, transportContext, sessionID, tokenRange, failureHandler, executorService);
     }
 
+    /**
+     * Selects a single replica to act as the coordinator for this token range. The pick varies from range to range, so
+     * that coordinator load is spread across replicas.
+     */
     @Override
-    protected void onSSTablesProduced(Set<SSTableDescriptor> sstables)
+    List<RingInstance> getReplicas()
     {
-        throw new UnsupportedOperationException("TrackedDirectStreamSession is not yet implemented");
+        List<RingInstance> rangeReplicas = tokenRangeMapping.getSubRanges(tokenRange)
+                                                             .asMapOfRanges().values().stream()
+                                                             .flatMap(Collection::stream)
+                                                             .collect(Collectors.toList());
+        List<RingInstance> candidates = BulkWriteValidator.coordinatorCandidates(rangeReplicas,
+                                                                                 failureHandler.getFailedInstances());
+
+        Preconditions.checkState(!candidates.isEmpty(),
+                                 "No eligible coordinator candidates found for range %s out of replicas %s",
+                                 tokenRange, rangeReplicas);
+
+        RingInstance coordinator = pickCoordinator(candidates);
+        LOGGER.info("[{}]: Selected {} as coordinator for tracked range {} out of {} candidates",
+                    sessionID, coordinator.nodeName(), tokenRange, candidates.size());
+        return new ArrayList<>(List.of(coordinator));
     }
 
-    @Override
-    protected StreamResult doFinalizeStream()
+    /**
+     * Distributes the coordinator pick across candidates by shuffling them and taking the first, so token ranges owned
+     * by the same replica set don't all pick the same coordinator.
+     */
+    private RingInstance pickCoordinator(List<RingInstance> candidates)
     {
-        throw new UnsupportedOperationException("TrackedDirectStreamSession is not yet implemented");
+        return candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
     }
 
+    /**
+     * Validates coordinator received the write instead of CL check
+     */
     @Override
-    protected void sendRemainingSSTables()
+    protected void validateStreamResult(DirectStreamResult streamResult, List<CommitResult> commitResults)
     {
-        throw new UnsupportedOperationException("TrackedDirectStreamSession is not yet implemented");
+        validateCoordinatorWriteSucceeded(tokenRange, errors, commitResults, LOGGER, WRITE_PHASE, writerContext.job());
+    }
+
+    /**
+     * Validates that the upload and commit to coordinator succeeded, Cassandra's coordinated transfer takes care of
+     * consistency level validation internally once the coordinator accepts the import.
+     * <p>
+     * Note validation is scoped to a single coordinator and range, unlike {@code validateClOrFail} does not validate
+     * for entire ring.
+     */
+    private void validateCoordinatorWriteSucceeded(Range<BigInteger> tokenRange,
+                                                   List<StreamError> streamErrors,
+                                                   List<CommitResult> commitResults,
+                                                   Logger logger,
+                                                   String phase,
+                                                   JobInfo job)
+    {
+        List<String> failureMessages = new ArrayList<>();
+        streamErrors.forEach(error -> failureMessages.add(
+        String.format("upload to %s failed: %s", error.instance.nodeName(), error.errMsg)));
+        commitResults.forEach(commitResult -> commitResult.failures.forEach((uuid, err) -> failureMessages.add(
+        String.format("commit on %s failed: %s", commitResult.instance.nodeName(), err.errMsg))));
+
+        if (failureMessages.isEmpty())
+        {
+            logger.info("Succeeded {} for tracked keyspace range {} for job {}", phase, tokenRange, job.getId());
+            return;
+        }
+
+        String message = String.format("Failed to write tracked keyspace range %s for job %s in phase %s. %s",
+                                       tokenRange, job.getId(), phase, failureMessages);
+        logger.error(message);
+        throw new ImportFailedException(message);
     }
 }
