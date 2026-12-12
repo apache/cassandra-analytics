@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 import org.apache.cassandra.bridge.CassandraBridgeImplementation;
+import org.apache.cassandra.bridge.TokenRange;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
@@ -406,5 +407,86 @@ public class ReaderUtilsTests
                     throw new RuntimeException(exception);
                 }
             });
+    }
+
+    @Test
+    public void testOverlaps()
+    {
+        qt().forAll(arbitrary().enumValues(Partitioner.class), arbitrary().pick(SSTABLE_FORMATS))
+            .checkAssert((partitioner, format) -> {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                try (TemporaryDirectory directory = new TemporaryDirectory())
+                {
+                    TestSchema schema = TestSchema.basic(BRIDGE);
+                    schema.writeSSTable(directory, BRIDGE, partitioner, writer -> {
+                        for (int row = 0; row < ROWS; row++)
+                        {
+                            for (int column = 0; column < COLUMNS; column++)
+                            {
+                                writer.write(row, column, row + column);
+                            }
+                        }
+                    });
+                    assertThat(TestSSTable.countIn(directory.path())).isEqualTo(1);
+                    SSTable sstable = TestSSTable.firstIn(directory.path());
+
+                    // Every partition token this SSTable holds, in ascending order
+                    List<BigInteger> tokens = new ArrayList<>(ROWS);
+                    for (int row = 0; row < ROWS; row++)
+                    {
+                        tokens.add(BRIDGE.hash(partitioner, Int32Type.instance.decompose(row)));
+                    }
+                    Collections.sort(tokens);
+                    BigInteger min = tokens.get(0);
+                    BigInteger max = tokens.get(tokens.size() - 1);
+
+                    // Widest gap between adjacent partition tokens, for the "inside the span but empty" case
+                    int gapIndex = 0;
+                    BigInteger widest = BigInteger.ZERO;
+                    for (int i = 0; i < tokens.size() - 1; i++)
+                    {
+                        BigInteger gap = tokens.get(i + 1).subtract(tokens.get(i));
+                        if (gap.compareTo(widest) > 0)
+                        {
+                            widest = gap;
+                            gapIndex = i;
+                        }
+                    }
+
+                    assertThat(overlaps(sstable, partitioner, schema, TokenRange.openClosed(min.subtract(BigInteger.ONE), max)))
+                    .as("A range spanning the full first-to-last token span holds every partition (no seek)")
+                    .isTrue();
+
+                    assertThat(overlaps(sstable, partitioner, schema, TokenRange.openClosed(min, max)))
+                    .as("A range excluding only the first token still holds later partitions (seek)")
+                    .isTrue();
+
+                    assertThat(overlaps(sstable, partitioner, schema, TokenRange.openClosed(partitioner.minToken(), min.subtract(BigInteger.ONE))))
+                    .as("A range disjoint from the span, entirely below the first token holds nothing (no seek)")
+                    .isFalse();
+
+                    assertThat(overlaps(sstable, partitioner, schema, TokenRange.openClosed(max, partitioner.maxToken())))
+                    .as("A range disjoint from the span, entirely above the last token holds nothing (no seek)")
+                    .isFalse();
+
+                    TokenRange gapRange = TokenRange.openClosed(tokens.get(gapIndex),
+                                                                tokens.get(gapIndex + 1).subtract(BigInteger.ONE));
+                    assertThat(overlaps(sstable, partitioner, schema, gapRange))
+                    .as("A range inside the span but in a gap between adjacent partitions holds nothing (seek)")
+                    .isFalse();
+                }
+                catch (IOException exception)
+                {
+                    throw new RuntimeException(exception);
+                }
+            });
+    }
+
+    private static boolean overlaps(SSTable sstable,
+                                    Partitioner partitioner,
+                                    TestSchema schema,
+                                    TokenRange range) throws IOException
+    {
+        return BRIDGE.overlaps(sstable, partitioner, schema.keyspace, schema.table, 128, 256, Collections.singletonList(range)).get(0);
     }
 }

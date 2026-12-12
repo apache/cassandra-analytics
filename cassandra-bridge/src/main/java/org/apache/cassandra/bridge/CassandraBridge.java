@@ -31,6 +31,7 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -431,6 +432,33 @@ public abstract class CassandraBridge
     @VisibleForTesting
     public abstract void sstableToJson(Path dataDbFile, OutputStream output) throws FileNotFoundException;
 
+    /**
+     * Serialize the partitions specified in {@code partitionKeys} of an on-disk SSTable, or the whole
+     * SSTable when {@code partitionKeys} is empty, using Cassandra's native {@code sstabledump} JSON format.
+     *
+     * <p>The output is produced by Cassandra's own dump formatter, so it is byte-for-byte the format {@code sstabledump}
+     * emits for the resolved Cassandra version.
+     *
+     * @param partitioner   Cassandra partitioner the SSTable was written with
+     * @param keyspace      keyspace name
+     * @param createStmt    create statement for the SSTable
+     * @param udtStatements user-defined types referenced by the table, or empty if there are none
+     * @param dataDbFile    path to the SSTable's {@code Data.db} component on local disk
+     * @param partitionKeys encoded partition keys to serialize
+     * @param rawTime       {@code true} if cell timestamps/deletion times should be emitted as raw integers,
+     *                      {@code false} for ISO-8601 dates
+     * @param out           stream the dump is written to
+     * @throws IOException if the SSTable could not be read
+     */
+    public abstract void sstableToJson(@NotNull Partitioner partitioner,
+                                       @NotNull String keyspace,
+                                       @NotNull String createStmt,
+                                       @NotNull Set<String> udtStatements,
+                                       @NotNull Path dataDbFile,
+                                       @NotNull Collection<ByteBuffer> partitionKeys,
+                                       boolean rawTime,
+                                       @NotNull OutputStream out) throws IOException;
+
     @VisibleForTesting
     public abstract Object toTupleValue(CqlField.CqlTuple type, Object[] values);
 
@@ -468,26 +496,101 @@ public abstract class CassandraBridge
      * @param table    table name
      * @param ssTable  SSTable instance
      * @return last repair time for a given SSTable by reading the Statistics.db file.
-     * @throws IOException
+     * @throws IOException if the Statistics.db component could not be read
      */
-    public abstract long lastRepairTime(@NotNull String keyspace,
-                                        @NotNull String table,
-                                        @NotNull SSTable ssTable) throws IOException;
+    public long lastRepairTime(@NotNull String keyspace,
+                               @NotNull String table,
+                               @NotNull SSTable ssTable) throws IOException
+    {
+        return repairMetadata(keyspace, table, ssTable).repairedAt;
+    }
 
     /**
+     * Read the incremental-repair state of an SSTable from the {@code Statistics.db} component.
+     *
+     * <p>This supersedes {@link #lastRepairTime}, which reports only {@link SSTableRepairMetadata#repairedAt}.
+     * An incremental-repair-aware backup additionally needs {@link SSTableRepairMetadata#pendingRepair}
+     * and {@link SSTableRepairMetadata#isTransient} to decide which repair pool an SSTable belongs to.
+     *
+     * @param keyspace keyspace name
+     * @param table    table name
+     * @param ssTable  SSTable instance
+     * @return the repair metadata recorded for the SSTable
+     * @throws IOException if the Statistics.db component could not be read
+     */
+    public abstract SSTableRepairMetadata repairMetadata(@NotNull String keyspace,
+                                                         @NotNull String table,
+                                                         @NotNull SSTable ssTable) throws IOException;
+
+    /**
+     * Determine, for each of {@code ranges}, whether this SSTable holds any partition whose token
+     * falls inside it. Ranges must be unwrapped and are open-closed.
+     *
+     * @param ssTable          SSTable instance
+     * @param partitioner      Cassandra partitioner
+     * @param keyspace         keyspace name
+     * @param table            table name
+     * @param minIndexInterval minIndexInterval configured in the TableMetaData
+     * @param maxIndexInterval maxIndexInterval configured in the TableMetadata
+     * @param ranges           list of token ranges
+     * @return for each range in {@code ranges}, whether this SSTable holds a partition in it
+     * @throws IOException when reading any SSTable components fails
+     */
+    public List<Boolean> overlaps(@NotNull SSTable ssTable,
+                                  @NotNull Partitioner partitioner,
+                                  @NotNull String keyspace,
+                                  @NotNull String table,
+                                  int minIndexInterval,
+                                  int maxIndexInterval,
+                                  @NotNull List<TokenRange> ranges) throws IOException
+    {
+        SSTableSummary summary = getSSTableSummary(partitioner, ssTable, minIndexInterval, maxIndexInterval);
+        TokenRange sstableRange = TokenRange.closed(summary.firstToken, summary.lastToken);
+        List<Boolean> results = new ArrayList<>(ranges.size());
+        for (TokenRange range : ranges)
+        {
+            if (!range.isConnected(sstableRange))
+            {
+                // The range lies wholly below the first token or wholly above the last
+                results.add(false);
+            }
+            else if (range.encloses(sstableRange))
+            {
+                // Every token this SSTable holds is inside the range, and an SSTable always holds
+                // at least one partition, so there is nothing to disambiguate
+                results.add(true);
+            }
+            else
+            {
+                // The ranges overlap, but that may be only because this SSTable's span surrounds
+                // the range while holding no partition inside it. Use index to make the determination.
+                results.add(primaryIndexContainsRange(partitioner, keyspace, table, ssTable,
+                                                     minIndexInterval, maxIndexInterval, range));
+            }
+        }
+        return results;
+    }
+
+    /**
+     * Whether the SSTable's primary index holds a partition whose token falls inside {@code range}.
+     *
+     * @param partitioner      Cassandra partitioner
+     * @param keyspace         keyspace name
+     * @param table            table name
      * @param ssTable          SSTable instance
      * @param minIndexInterval minIndexInterval configured in the TableMetaData
-     * @param partitioner      Cassandra partitioner
      * @param maxIndexInterval maxIndexInterval configured in the TableMetadata
-     * @param ranges           a list of token ranges
-     * @return a list boolean value if corresponding token range in `ranges` list parameter overlaps with the SSTable.
-     * The SSTable may or may not contain data for the range.
+     * @param range            a non-wrapping, open-closed token range
+     * @return {@code true} if a partition in the {@code range} exists in this SSTable
+     * @throws IOException reading the index components failed
      */
-    public abstract List<Boolean> overlaps(@NotNull SSTable ssTable,
-                                           @NotNull Partitioner partitioner,
-                                           int minIndexInterval,
-                                           int maxIndexInterval,
-                                           @NotNull List<TokenRange> ranges) throws IOException;
+    protected abstract boolean primaryIndexContainsRange(@NotNull Partitioner partitioner,
+                                                         @NotNull String keyspace,
+                                                         @NotNull String table,
+                                                         @NotNull SSTable ssTable,
+                                                         int minIndexInterval,
+                                                         int maxIndexInterval,
+                                                         @NotNull TokenRange range) throws IOException;
 
     /**
      * @param partitioner     Cassandra partitioner

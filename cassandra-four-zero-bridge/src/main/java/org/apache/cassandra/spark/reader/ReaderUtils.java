@@ -41,6 +41,8 @@ import java.util.zip.CRC32;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.analytics.stats.Stats;
+import org.apache.cassandra.bridge.TokenRange;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.DecoratedKey;
@@ -220,6 +222,43 @@ public final class ReaderUtils extends TokenUtils
             }
         }
         return null;
+    }
+
+    /**
+     * Determine whether a BIG-format SSTable holds at least one partition whose token falls inside
+     * {@code range}, by seeking into Index.db.
+     *
+     * @param sstable          the sstable to search
+     * @param partitioner      partitioner the sstable was written with
+     * @param range            non-wrapping, open-closed token range to test
+     * @param minIndexInterval table's minimum index interval, for reading Summary.db
+     * @param maxIndexInterval table's maximum index interval, for reading Summary.db
+     * @param stats            stats instance
+     * @return true if some partition in this SSTable has a token inside {@code range}
+     * @throws IOException if Index.db could not be read
+     */
+    public static boolean primaryIndexContainsRange(@NotNull SSTable sstable,
+                                                    @NotNull IPartitioner partitioner,
+                                                    @NotNull TokenRange range,
+                                                    int minIndexInterval,
+                                                    int maxIndexInterval,
+                                                    @NotNull Stats stats) throws IOException
+    {
+        SummaryDbUtils.Summary summary = SummaryDbUtils.readSummary(sstable, partitioner,
+                                                                    minIndexInterval, maxIndexInterval);
+        long searchStartOffset = summary == null
+                                 ? 0L
+                                 : SummaryDbUtils.findIndexOffsetInSummary(summary.summary(), partitioner,
+                                                                           range.firstEnclosedValue());
+
+        try (InputStream primaryIndex = sstable.openPrimaryIndexStream())
+        {
+            if (primaryIndex == null)
+            {
+                throw new IOException("Could not read Index.db file for sstable " + sstable.getDataFileName());
+            }
+            return IndexDbUtils.containsTokenInRange(new DataInputStream(primaryIndex), partitioner, range, stats, searchStartOffset);
+        }
     }
 
     public static boolean anyFilterKeyInIndex(@NotNull SSTable ssTable,
