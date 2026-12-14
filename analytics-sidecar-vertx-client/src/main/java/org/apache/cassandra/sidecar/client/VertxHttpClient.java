@@ -56,6 +56,7 @@ import io.vertx.ext.web.client.predicate.ResponsePredicateResult;
 import io.vertx.ext.web.codec.BodyCodec;
 import org.apache.cassandra.sidecar.common.request.Request;
 import org.apache.cassandra.sidecar.common.request.UploadableRequest;
+import org.apache.cassandra.sidecar.common.utils.Preconditions;
 
 import static org.apache.cassandra.sidecar.common.http.SidecarHttpHeaderNames.AUTH_ROLE;
 import static org.apache.cassandra.sidecar.common.utils.StringUtils.isNullOrEmpty;
@@ -311,16 +312,22 @@ public class VertxHttpClient implements HttpClient
 
         options = options.setSsl(true);
 
-        if (config.trustStoreInputStream() != null && config.trustStorePassword() != null)
+        if (config.trustStoreInputStream() != null)
         {
+            Preconditions.checkArgument(!isNullOrEmpty(config.trustStorePassword()),
+                                        "Truststore is configured without a password. "
+                                        + "Provide trustStorePassword or remove the truststore");
             TrustOptions trustOptions = buildKeyCertOptions(config.trustStoreInputStream(),
                                                             config.trustStorePassword(),
                                                             config.trustStoreType());
             options = options.setTrustOptions(trustOptions);
         }
 
-        if (config.keyStoreInputStream() != null && config.keyStorePassword() != null)
+        if (config.keyStoreInputStream() != null)
         {
+            Preconditions.checkArgument(!isNullOrEmpty(config.keyStorePassword()),
+                                        "Keystore is configured without a password. "
+                                        + "Provide keyStorePassword or remove the keystore");
             KeyCertOptions keyCertOptions = buildKeyCertOptions(config.keyStoreInputStream(),
                                                                 config.keyStorePassword(),
                                                                 config.keyStoreType());

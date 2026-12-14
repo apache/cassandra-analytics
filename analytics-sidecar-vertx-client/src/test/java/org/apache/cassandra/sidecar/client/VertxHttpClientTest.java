@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.sidecar.client;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -25,9 +28,12 @@ import org.junit.jupiter.api.Test;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.ext.web.client.HttpRequest;
+import io.vertx.ext.web.client.WebClientOptions;
 
 import static org.apache.cassandra.sidecar.common.http.SidecarHttpHeaderNames.AUTH_ROLE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -66,6 +72,75 @@ public class VertxHttpClientTest
         }
     }
 
+    @Test
+    public void testApplySSLOptionsThrowsWhenTrustStoreHasNoPassword()
+    {
+        HttpClientConfig config = sslConfigBuilder().trustStoreInputStream(emptyStore()).build();
+        assertThatThrownBy(() -> VertxHttpClient.applySSLOptions(new WebClientOptions(), config))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Truststore")
+        .hasMessageContaining("trustStorePassword");
+    }
+
+    @Test
+    public void testApplySSLOptionsThrowsWhenKeyStoreHasNoPassword()
+    {
+        HttpClientConfig config = sslConfigBuilder().keyStoreInputStream(emptyStore()).build();
+        assertThatThrownBy(() -> VertxHttpClient.applySSLOptions(new WebClientOptions(), config))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Keystore")
+        .hasMessageContaining("keyStorePassword");
+    }
+
+    @Test
+    public void testApplySSLOptionsAcceptsStoresWithPasswords()
+    {
+        HttpClientConfig config = sslConfigBuilder().trustStoreInputStream(emptyStore())
+                                                    .trustStorePassword("truststore-password")
+                                                    .keyStoreInputStream(emptyStore())
+                                                    .keyStorePassword("keystore-password")
+                                                    .build();
+        assertThatNoException().isThrownBy(() -> VertxHttpClient.applySSLOptions(new WebClientOptions(), config));
+    }
+
+    @Test
+    public void testApplySSLOptionsAcceptsNoStoresConfigured()
+    {
+        HttpClientConfig config = sslConfigBuilder().build();
+        assertThatNoException().isThrownBy(() -> VertxHttpClient.applySSLOptions(new WebClientOptions(), config));
+    }
+
+    @Test
+    public void testApplySSLOptionsThrowsWhenTrustStorePasswordIsEmpty()
+    {
+        HttpClientConfig config = sslConfigBuilder().trustStoreInputStream(emptyStore())
+                                                    .trustStorePassword("")
+                                                    .build();
+        assertThatThrownBy(() -> VertxHttpClient.applySSLOptions(new WebClientOptions(), config))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Truststore");
+    }
+
+    @Test
+    public void testApplySSLOptionsThrowsWhenKeyStorePasswordIsEmpty()
+    {
+        HttpClientConfig config = sslConfigBuilder().keyStoreInputStream(emptyStore())
+                                                    .keyStorePassword("")
+                                                    .build();
+        assertThatThrownBy(() -> VertxHttpClient.applySSLOptions(new WebClientOptions(), config))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Keystore");
+    }
+
+    @Test
+    public void testConstructorFailsFastWhenStoreConfiguredWithoutPassword()
+    {
+        HttpClientConfig config = sslConfigBuilder().trustStoreInputStream(emptyStore()).build();
+        assertThatThrownBy(() -> new VertxHttpClient(vertx, config))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Truststore");
+    }
+
     private HttpClientConfig.Builder<?> httpClientConfigBuilder()
     {
         return new HttpClientConfig.Builder<>()
@@ -73,5 +148,15 @@ public class VertxHttpClientTest
                .ssl(false)
                .timeoutMillis(100)
                .idleTimeoutMillis(100);
+    }
+
+    private HttpClientConfig.Builder<?> sslConfigBuilder()
+    {
+        return httpClientConfigBuilder().ssl(true);
+    }
+
+    private static InputStream emptyStore()
+    {
+        return new ByteArrayInputStream(new byte[0]);
     }
 }
