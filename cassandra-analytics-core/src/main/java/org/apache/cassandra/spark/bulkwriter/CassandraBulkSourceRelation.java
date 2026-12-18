@@ -137,11 +137,12 @@ public class CassandraBulkSourceRelation extends BaseRelation implements Inserta
         BroadcastableTableSchema broadcastableTableSchema = broadcastConfig.value().getBroadcastableSchemaInfo().getBroadcastableTableSchema();
         boolean isMurmur3Partitioner = writerContext.cluster().getPartitioner() == Partitioner.Murmur3Partitioner;
         Tokenizer tokenizer = new Tokenizer(broadcastableTableSchema, isMurmur3Partitioner);
-        JavaPairRDD<DecoratedKey, Object[]> sortedRDD = data.toJavaRDD()
+        // The sorted value is the serialized row, not the Object[]: see PackedRows
+        JavaPairRDD<DecoratedKey, byte[]> sortedRDD = data.toJavaRDD()
                                                             .map(Row::toSeq)
                                                             .map(seq -> JavaConverters.seqAsJavaListConverter(seq).asJava().toArray())
                                                             .map(broadcastableTableSchema::normalize)
-                                                            .keyBy(tokenizer::getDecoratedKey)
+                                                            .mapPartitionsToPair(rows -> PackedRows.pack(rows, tokenizer))
                                                             .repartitionAndSortWithinPartitions(writerContext.job().getTokenPartitioner());
         persist(sortedRDD, data.columns());
     }
@@ -177,7 +178,7 @@ public class CassandraBulkSourceRelation extends BaseRelation implements Inserta
         }
     }
 
-    private void persist(@NotNull JavaPairRDD<DecoratedKey, Object[]> sortedRDD, String[] columnNames)
+    private void persist(@NotNull JavaPairRDD<DecoratedKey, byte[]> sortedRDD, String[] columnNames)
     {
         onDirectTransport(ctx -> writeValidator.setPhase("UploadAndCommit"));
         onCloudStorageTransport(ctx -> {
@@ -343,10 +344,10 @@ public class CassandraBulkSourceRelation extends BaseRelation implements Inserta
      * @param columnNames column names array
      * @return FlatMapFunction
      */
-    private static FlatMapFunction<Iterator<Tuple2<DecoratedKey, Object[]>>, WriteResult>
+    private static FlatMapFunction<Iterator<Tuple2<DecoratedKey, byte[]>>, WriteResult>
     writeRowsInPartition(Broadcast<BulkWriterConfig> config, String[] columnNames)
     {
-        return iterator -> Collections.singleton(new RecordWriter(config.getValue(), columnNames).write(iterator)).iterator();
+        return iterator -> Collections.singleton(new RecordWriter(config.getValue(), columnNames).write(PackedRows.unpack(iterator))).iterator();
     }
 
     /**
